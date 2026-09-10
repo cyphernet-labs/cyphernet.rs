@@ -79,7 +79,7 @@ impl CipherState {
         ad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        if self.k.is_empty() {
+        if !self.has_key() {
             Ok(plaintext.to_vec())
         } else {
             // If k is non-empty returns ENCRYPT(k, n++, ad, plaintext).
@@ -93,7 +93,7 @@ impl CipherState {
         ad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        if self.k.is_empty() {
+        if !self.has_key() {
             Ok(ciphertext.to_vec())
         } else {
             // If k is non-empty returns DECRYPT(k, n++, ad, ciphertext).
