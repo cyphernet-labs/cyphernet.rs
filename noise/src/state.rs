@@ -581,7 +581,7 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
                             handshake_hash: handshake.state.get_handshake_hash(),
                             remote_static_pubkey: handshake.keyset.rs.clone(),
                         };
-                        Ok((vec![], vec![]))
+                        Ok((vec![], read_payload))
                     }
                 }
             }
