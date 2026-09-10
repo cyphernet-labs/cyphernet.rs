@@ -49,9 +49,6 @@ pub(crate) fn encrypt(
     associated_data: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, EncryptionError> {
-    if plaintext.is_empty() {
-        return Ok(vec![]);
-    }
     let payload = Payload {
         msg: plaintext,
         aad: associated_data,
@@ -70,9 +67,6 @@ pub(crate) fn decrypt(
     associated_data: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, EncryptionError> {
-    if ciphertext.is_empty() {
-        return Ok(vec![]);
-    }
     let payload = Payload {
         msg: ciphertext,
         aad: associated_data,
