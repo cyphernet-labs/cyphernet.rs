@@ -317,8 +317,8 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 let mut message_buffer = Vec::<u8>::new();
                 // 1. Fetches and deletes the next message pattern from message_patterns, then
                 // sequentially processes each token from the message pattern:
-                //   - For "e": Sets e (which must be empty) to GENERATE_KEYPAIR(). Appends
-                //     e.public_key to the buffer. Calls MixHash(e.public_key).
+                //   - For "e": Appends the ephemeral public key supplied in the keyset to the
+                //     buffer. Calls MixHash(e.public_key).
                 //   - For "s": Appends EncryptAndHash(s.public_key) to the buffer.
                 //   - For "ee": Calls MixKey(DH(e, re)).
                 //   - For "es": Calls MixKey(DH(e, rs)) if initiator, MixKey(DH(s, re)) if
@@ -330,12 +330,10 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 for pat in seq {
                     match pat {
                         MessagePattern::E => {
-                            let (e, pubkey) = E::generate_keypair();
-                            let pk = pubkey.to_pk_compressed();
+                            let pk = self.keyset.e.to_pk()?.to_pk_compressed();
                             message_buffer.extend(pk.as_ref());
 
                             self.state.mix_hash(pk);
-                            self.keyset.e = e;
                         }
                         MessagePattern::S => {
                             let s = self.keyset.expect_s().to_pk()?.to_pk_compressed();
