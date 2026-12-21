@@ -351,21 +351,21 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                             let enc = self.state.encrypt_and_hash(s)?;
                             message_buffer.extend(&enc)
                         }
-                        MessagePattern::EE => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?)
-                        }
-                        MessagePattern::ES if self.is_initiator => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?)
-                        }
+                        MessagePattern::EE => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?),
+                        MessagePattern::ES if self.is_initiator => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?),
                         MessagePattern::ES => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?),
                         MessagePattern::SE if self.is_initiator => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?),
-                        MessagePattern::SE => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?)
-                        }
+                        MessagePattern::SE => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?),
                         MessagePattern::SS => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_rs())?),
@@ -428,10 +428,12 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                             pos = next_pos;
                         }
                         MessagePattern::EE => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?);
                         }
                         MessagePattern::ES if self.is_initiator => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
                         }
                         MessagePattern::ES => {
                             self.state
@@ -442,7 +444,8 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                                 .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?);
                         }
                         MessagePattern::SE => {
-                            self.state.mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
                         }
                         MessagePattern::SS => {
                             self.state

@@ -28,8 +28,7 @@ impl Role {
     }
 
     fn snow(self, keys: Keyset) -> snow::HandshakeState {
-        let mut builder = snow::Builder::new(PROTOCOL.parse().unwrap())
-            .prologue(PROLOGUE);
+        let mut builder = snow::Builder::new(PROTOCOL.parse().unwrap()).prologue(PROLOGUE);
         if let Some(e) = &keys.e {
             builder = builder.fixed_ephemeral_key_for_testing_only(e.as_slice());
         }
