@@ -110,12 +110,12 @@ impl Digest for Blake2bDigest {
 }
 
 fn make_keyset(
-    fixed_e: DeterministicX25519,
+    _fixed_e: DeterministicX25519,
     s: Option<DeterministicX25519>,
     rs: Option<PublicKey>,
 ) -> Keyset<DeterministicX25519> {
     Keyset {
-        e: fixed_e,
+        e: None,
         s,
         re: None,
         rs,

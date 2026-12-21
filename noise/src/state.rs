@@ -357,33 +357,35 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 for pat in seq {
                     match pat {
                         MessagePattern::E => {
+                            debug_assert!(self.keyset.e.is_none());
+
                             let (e, pubkey) = E::generate_keypair();
                             let pk = pubkey.to_pk_compressed();
                             message_buffer.extend(pk.as_ref());
 
                             self.state.mix_hash(pk);
-                            self.keyset.e = e;
+                            self.keyset.e = Some(e);
                         }
                         MessagePattern::S => {
                             let s = self.keyset.expect_s().to_pk()?.to_pk_compressed();
                             let enc = self.state.encrypt_and_hash(s)?;
                             message_buffer.extend(&enc)
                         }
-                        MessagePattern::EE => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_re())?)
-                        }
-                        MessagePattern::ES if self.is_initiator => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_rs())?)
-                        }
+                        MessagePattern::EE => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?),
+                        MessagePattern::ES if self.is_initiator => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?),
                         MessagePattern::ES => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?),
                         MessagePattern::SE if self.is_initiator => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?),
-                        MessagePattern::SE => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_rs())?)
-                        }
+                        MessagePattern::SE => self
+                            .state
+                            .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?),
                         MessagePattern::SS => self
                             .state
                             .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_rs())?),
@@ -466,10 +468,12 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                             pos = next_pos;
                         }
                         MessagePattern::EE => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_re())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_re())?);
                         }
                         MessagePattern::ES if self.is_initiator => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_rs())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
                         }
                         MessagePattern::ES => {
                             self.state
@@ -480,7 +484,8 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                                 .mix_key(self.keyset.expect_s().ecdh(self.keyset.expect_re())?);
                         }
                         MessagePattern::SE => {
-                            self.state.mix_key(self.keyset.e.ecdh(self.keyset.expect_rs())?);
+                            self.state
+                                .mix_key(self.keyset.expect_e().ecdh(self.keyset.expect_rs())?);
                         }
                         MessagePattern::SS => {
                             self.state
@@ -716,7 +721,7 @@ fn static_key_is_parsed_after_ephemeral() {
         let (bob_s, bob_pk) = PrivateKey::generate_keypair();
         let party = |is_initiator, s| -> NoiseState<PrivateKey, cypher::Sha256> {
             let keyset = Keyset {
-                e: PrivateKey::generate_keypair().0,
+                e: None,
                 s: Some(s),
                 re: None,
                 rs: None,

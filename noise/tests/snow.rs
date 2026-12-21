@@ -103,8 +103,13 @@ impl Ecdh for DeterministicX25519 {
     fn ecdh(&self, pk: &Self::Pk) -> Result<Self::SharedSecret, EcdhError> { self.0.ecdh(pk) }
 }
 
-fn make_keyset<E: Ecdh>(e: E, s: Option<E>, rs: Option<E::Pk>) -> Keyset<E> {
-    Keyset { e, s, re: None, rs }
+fn make_keyset<E: Ecdh>(_e: E, s: Option<E>, rs: Option<E::Pk>) -> Keyset<E> {
+    Keyset {
+        e: None,
+        s,
+        re: None,
+        rs,
+    }
 }
 
 fn needs_local_static(pattern: HandshakePattern, is_initiator: bool) -> bool {

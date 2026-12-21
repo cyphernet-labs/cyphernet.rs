@@ -192,7 +192,7 @@ impl HandshakePattern {
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Keyset<E: Ecdh> {
-    pub e: E,
+    pub e: Option<E>,
     pub s: Option<E>,
     pub re: Option<E::Pk>,
     pub rs: Option<E::Pk>,
@@ -200,9 +200,8 @@ pub struct Keyset<E: Ecdh> {
 
 impl<E: Ecdh> Keyset<E> {
     pub fn noise_nn() -> Self {
-        let pair = E::generate_keypair();
         Self {
-            e: pair.0,
+            e: None,
             s: None,
             re: None,
             rs: None,
@@ -222,6 +221,10 @@ impl<E: Ecdh> Keyset<E> {
     }
 
     pub fn expect_s(&self) -> &E { self.s.as_ref().expect("static key must be known") }
+
+    pub fn expect_e(&self) -> &E {
+        self.e.as_ref().expect("local ephemeral key must be known at this stage")
+    }
 
     pub fn expect_re(&self) -> &E::Pk {
         self.re.as_ref().expect("remote ephemeral key must be known at this stage")

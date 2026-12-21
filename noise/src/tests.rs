@@ -95,7 +95,7 @@ const ALL_PATTERNS: [(&str, InitiatorPattern, OneWayPattern); 12] = [
 
 fn keyset<E: Ecdh>(s: Option<E>, rs: Option<E::Pk>) -> Keyset<E> {
     Keyset {
-        e: E::generate_keypair().0,
+        e: None,
         s,
         re: None,
         rs,
@@ -485,6 +485,13 @@ fn keyset_pre_message_resolution_and_kk_ordering() {
         kk.pre_messages().iter().filter_map(|p| bob_ks.pre_message_key(*p, false)).collect();
     assert_eq!(alice_pre, vec![alice_pk, bob_pk]);
     assert_eq!(bob_pre, vec![alice_pk, bob_pk]);
+}
+
+#[test]
+#[should_panic(expected = "ephemeral key must be known at this stage")]
+fn keyset_expect_e_panics_when_missing() {
+    let ks = Keyset::<PrivateKey>::noise_nn();
+    let _ = ks.expect_e();
 }
 
 #[test]
