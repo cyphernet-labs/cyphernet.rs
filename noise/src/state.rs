@@ -57,19 +57,19 @@ impl WithTruncated for SharedSecret {
 
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub struct CipherState {
-    k: SharedSecret,
+    k: Option<SharedSecret>,
     n: NoiseNonce,
 }
 
 impl CipherState {
-    pub fn new() -> Self { CipherState { k: [0u8; 32], n: 0 } }
+    pub fn new() -> Self { CipherState { k: None, n: 0 } }
 
     pub fn initialize_key(&mut self, key: SharedSecret) {
-        self.k = key;
+        self.k = Some(key);
         self.n = 0;
     }
 
-    pub fn has_key(&self) -> bool { self.k != [0u8; 32] }
+    pub fn has_key(&self) -> bool { self.k.is_some() }
 
     pub fn nonce(&self) -> NoiseNonce { self.n }
 
@@ -80,13 +80,13 @@ impl CipherState {
         ad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        if self.k.is_empty() {
-            Ok(plaintext.to_vec())
-        } else {
+        if let Some(k) = self.k {
             // If k is non-empty returns ENCRYPT(k, n++, ad, plaintext).
-            let ciphertext = encrypt(self.k, self.n, ad, plaintext);
+            let ciphertext = encrypt(k, self.n, ad, plaintext);
             self.n += 1;
             ciphertext
+        } else {
+            Ok(plaintext.to_vec())
         }
     }
     pub fn decrypt_with_ad(
@@ -94,19 +94,25 @@ impl CipherState {
         ad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        if self.k.is_empty() {
-            Ok(ciphertext.to_vec())
-        } else {
+        if let Some(k) = self.k {
             // If k is non-empty returns DECRYPT(k, n++, ad, ciphertext).
             // If an authentication failure occurs in DECRYPT() then n is not incremented and an
             // error is signaled to the caller.
-            let plaintext = decrypt(self.k, self.n, ad, ciphertext)?;
+            let plaintext = decrypt(k, self.n, ad, ciphertext)?;
             self.n += 1;
             Ok(plaintext)
+        } else {
+            Ok(ciphertext.to_vec())
         }
     }
 
-    pub fn rekey(&mut self) { self.k = rekey(self.k); }
+    /// # Panic
+    ///
+    /// Panics if the key was not initialized, i.e. `self.has_key() == false`.
+    pub fn rekey(&mut self) {
+        let k = self.k.expect("rekeying un-initialized key is prohibited");
+        self.k = Some(rekey(k));
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
