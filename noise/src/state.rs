@@ -422,10 +422,11 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                         }
                         MessagePattern::S => {
                             debug_assert!(self.keyset.rs.is_none());
-                            let next_pos = match self.state.cipher.has_key() {
-                                true => D::OUTPUT_LEN + 16,
-                                false => D::OUTPUT_LEN,
+                            let len = match self.state.cipher.has_key() {
+                                true => E::Pk::COMPRESSED_LEN + 16,
+                                false => E::Pk::COMPRESSED_LEN,
                             };
+                            let next_pos = pos + len;
                             let temp = self.state.decrypt_and_hash(&message[pos..next_pos])?;
                             self.keyset.rs = Some(E::Pk::from_pk_compressed_slice(&temp)?);
                             pos = next_pos;
@@ -659,4 +660,50 @@ fn nn_splits_on_the_last_message() {
     assert_eq!(reply, b"pong");
     assert_eq!(initiator.get_handshake_hash(), Some(hash));
     assert_eq!(responder.advance(&[]), Err(NoiseError::HandshakeComplete));
+}
+
+#[test]
+fn static_key_is_parsed_after_ephemeral() {
+    use cypher::x25519::PrivateKey;
+    use cypher::EcSk;
+
+    use crate::{InitiatorPattern, OneWayPattern};
+
+    // `s` follows `e` in one message: unkeyed in IN (`e, s`), keyed in XX (`e, ee, s, es`).
+    for (initiator, responder) in [
+        (InitiatorPattern::Immediately, OneWayPattern::No),
+        (InitiatorPattern::Xmitted, OneWayPattern::Xmitted),
+    ] {
+        let pattern = HandshakePattern {
+            initiator,
+            responder,
+        };
+        let (alice_s, alice_pk) = PrivateKey::generate_keypair();
+        let (bob_s, bob_pk) = PrivateKey::generate_keypair();
+        let party = |is_initiator, s| -> NoiseState<PrivateKey, cypher::Sha256> {
+            let keyset = Keyset {
+                e: PrivateKey::generate_keypair().0,
+                s: Some(s),
+                re: None,
+                rs: None,
+            };
+            NoiseState::initialize::<32>(pattern, is_initiator, &[], keyset)
+        };
+        let (mut alice, mut bob) = (party(true, alice_s), party(false, bob_s));
+
+        // Each side reads exactly `next_read_len()` bytes, as a stream transport does.
+        let mut message = alice.advance(&[]).unwrap();
+        let (mut reader, mut writer) = (&mut bob, &mut alice);
+        while !message.is_empty() {
+            assert_eq!(reader.next_read_len(), message.len());
+            message = reader.advance(&message).unwrap();
+            std::mem::swap(&mut reader, &mut writer);
+        }
+
+        assert!(alice.get_handshake_hash().is_some());
+        assert_eq!(alice.get_handshake_hash(), bob.get_handshake_hash());
+        assert_eq!(bob.get_remote_static_key(), Some(alice_pk));
+        let bob_sent_static = responder == OneWayPattern::Xmitted;
+        assert_eq!(alice.get_remote_static_key(), bob_sent_static.then_some(bob_pk));
+    }
 }
