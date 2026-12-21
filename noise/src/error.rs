@@ -88,6 +88,9 @@ pub enum NoiseError {
     /// handshake is complete, no further advance is possible
     HandshakeComplete,
 
+    /// handshake failed and cannot be resumed
+    HandshakeFailed,
+
     #[display(inner)]
     #[from]
     Encryption(EncryptionError),
