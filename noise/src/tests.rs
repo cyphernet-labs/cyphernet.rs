@@ -1131,6 +1131,7 @@ fn error_display_and_from_conversions() {
     assert_eq!(IncompleteHandshake.to_string(), "incomplete Noise handshake");
     assert!(NoiseError::PayloadNotEmpty.to_string().contains("non-empty payload"));
     assert!(NoiseError::HandshakeComplete.to_string().contains("complete"));
+    assert!(NoiseError::HandshakeFailed.to_string().contains("failed"));
     assert!(HandshakeError::UnexpectedVersion { version: 2, act: 1 }
         .to_string()
         .contains("version"));

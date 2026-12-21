@@ -334,7 +334,7 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
     /// # Errors
     ///
     /// If any EncryptAndHash() call returns an error
-    fn write_message(&mut self, payload: &[u8]) -> Result<HandshakeAct, EncryptionError> {
+    fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, EncryptionError> {
         match self.write_message_patterns.pop_front() {
             Some(seq) => {
                 let msg_len = self.pattern_overhead_len(seq).saturating_add(payload.len());
@@ -394,28 +394,23 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
 
                 // 2. Appends EncryptAndHash(payload) to the buffer.
                 message_buffer.extend(self.state.encrypt_and_hash(payload)?);
-
-                // 3. If there are no more message patterns returns two new CipherState objects by
-                // calling Split().
-                Ok(self.complete_act(message_buffer))
+                Ok(message_buffer)
             }
             None => unreachable!("no handshake message left to write"),
         }
     }
 
-    /// Takes a byte sequence containing a Noise handshake message, and a payload_buffer to write
-    /// the message's plaintext payload into.
+    /// Returns the plaintext payload of a Noise handshake message.
     ///
     /// # Errors
     ///
     /// If any DecryptAndHash() call returns an error
-    fn read_message(&mut self, message: &[u8]) -> Result<HandshakeAct, EncryptionError> {
+    fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>, EncryptionError> {
         match self.read_message_patterns.pop_front() {
             Some(seq) => {
                 if message.len() > MAX_MSG_LEN {
                     return Err(EncryptionError::ExceedingMaxLength(message.len()));
                 }
-                let mut payload_buffer = Vec::new();
                 let mut pos = 0usize;
 
                 // Performs the following steps:
@@ -494,14 +489,8 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                     }
                 }
 
-                // 2. Calls DecryptAndHash() on the remaining bytes of the message and stores the
-                // output into payload_buffer.
-                let output = self.state.decrypt_and_hash(&message[pos..])?;
-                payload_buffer.extend(output);
-
-                // 3. If there are no more message patterns returns two new CipherState objects by
-                // calling Split().
-                Ok(self.complete_act(payload_buffer))
+                // 2. Calls DecryptAndHash() on the remaining bytes of the message.
+                self.state.decrypt_and_hash(&message[pos..])
             }
             None => unreachable!("no handshake message left to read"),
         }
@@ -540,26 +529,29 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
         pos
     }
 
-    fn complete_act(&mut self, buffer: Vec<u8>) -> HandshakeAct {
+    fn into_next_state(mut self) -> NoiseState<E, D> {
         if !self.read_message_patterns.is_empty() || !self.write_message_patterns.is_empty() {
-            return HandshakeAct::Buffer(buffer);
+            return NoiseState::Handshake(self);
         }
-        let (c1, c2) = self.state.split();
-        let (sending, receiving) = if self.is_initiator { (c1, c2) } else { (c2, c1) };
-        HandshakeAct::Split(buffer, sending, receiving)
-    }
-}
 
-#[derive(Clone, Eq, PartialEq, Debug)]
-pub enum HandshakeAct {
-    Buffer(Vec<u8>),
-    Split(Vec<u8>, CipherState, CipherState),
+        // 3. Split after the final payload, whether we read it or wrote it.
+        let (c1, c2) = self.state.split();
+        let (sending_cipher, receiving_cipher) =
+            if self.is_initiator { (c1, c2) } else { (c2, c1) };
+        NoiseState::Active {
+            sending_cipher,
+            receiving_cipher,
+            handshake_hash: self.state.get_handshake_hash(),
+            remote_static_pubkey: self.keyset.rs,
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum NoiseState<E: Ecdh, D: Digest> {
     AwaitWrite(HandshakeState<E, D>),
     Handshake(HandshakeState<E, D>),
+    Failed,
     Active {
         sending_cipher: CipherState,
         receiving_cipher: CipherState,
@@ -589,10 +581,8 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         }
     }
 
-    /// Takes incoming data from the remote peer, advances internal state machine
-    /// and returns a data to be sent to the remote peer for the next handshake
-    /// act. If no reply is required, returns an empty vector. On subsequent
-    /// calls return [`NoiseError::HandshakeComplete`] error.
+    /// Advances the handshake with empty payloads. Returns the next message
+    /// to send, or an empty vector if no reply is required.
     pub fn advance(&mut self, input: &[u8]) -> Result<Vec<u8>, NoiseError> {
         let (output, payload) = self.advance_with_payload(input, &[])?;
         if !payload.is_empty() {
@@ -602,59 +592,39 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         }
     }
 
+    /// Returns the outgoing handshake message and the received payload.
+    /// After completion, further calls return [`NoiseError::HandshakeComplete`].
+    /// A read or write error discards the handshake and further calls return
+    /// [`NoiseError::HandshakeFailed`].
     pub fn advance_with_payload(
         &mut self,
         input: &[u8],
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), NoiseError> {
-        match self {
-            NoiseState::AwaitWrite(handshake) => {
+        // Moving the handshake out lets each `?` discard it on failure (Noise §5).
+        let (mut handshake, read_payload) = match std::mem::replace(self, Self::Failed) {
+            Self::AwaitWrite(handshake) => {
                 debug_assert!(input.is_empty());
-                let mut handshake = handshake.clone();
-                let act = handshake.write_message(payload)?;
-                match act {
-                    HandshakeAct::Buffer(buffer) => {
-                        *self = NoiseState::Handshake(handshake);
-                        Ok((buffer, vec![]))
-                    }
-                    _ => unreachable!("all supported handshake patterns require a reply"),
-                }
+                (handshake, vec![])
             }
-            NoiseState::Handshake(handshake) => {
-                let mut handshake = handshake.clone();
-                let act = handshake.read_message(input)?;
-                let read_payload = match act {
-                    HandshakeAct::Buffer(payload) => payload,
-                    HandshakeAct::Split(read_payload, sending_cipher, receiving_cipher) => {
-                        debug_assert!(payload.is_empty());
-                        *self = NoiseState::Active {
-                            sending_cipher,
-                            receiving_cipher,
-                            handshake_hash: handshake.state.get_handshake_hash(),
-                            remote_static_pubkey: handshake.keyset.rs,
-                        };
-                        return Ok((vec![], read_payload));
-                    }
-                };
-                let act = handshake.write_message(payload)?;
-                match act {
-                    HandshakeAct::Buffer(buffer) => {
-                        *self = NoiseState::Handshake(handshake);
-                        Ok((buffer, read_payload))
-                    }
-                    HandshakeAct::Split(buffer, sending_cipher, receiving_cipher) => {
-                        *self = NoiseState::Active {
-                            sending_cipher,
-                            receiving_cipher,
-                            handshake_hash: handshake.state.get_handshake_hash(),
-                            remote_static_pubkey: handshake.keyset.rs,
-                        };
-                        Ok((buffer, read_payload))
-                    }
-                }
+            Self::Handshake(mut handshake) => {
+                let read_payload = handshake.read_message(input)?;
+                (handshake, read_payload)
             }
-            NoiseState::Active { .. } => Err(NoiseError::HandshakeComplete),
-        }
+            active @ Self::Active { .. } => {
+                *self = active;
+                return Err(NoiseError::HandshakeComplete);
+            }
+            Self::Failed => return Err(NoiseError::HandshakeFailed),
+        };
+        let output = if handshake.write_message_patterns.is_empty() {
+            debug_assert!(payload.is_empty());
+            vec![]
+        } else {
+            handshake.write_message(payload)?
+        };
+        *self = handshake.into_next_state();
+        Ok((output, read_payload))
     }
 
     /// Provides information about next message length which should be read from a network stream.
@@ -662,20 +632,20 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         match self {
             NoiseState::AwaitWrite(_) => 0,
             NoiseState::Handshake(handshake) => handshake.next_read_len(),
-            NoiseState::Active { .. } => 0,
+            NoiseState::Active { .. } | NoiseState::Failed => 0,
         }
     }
 
     pub fn get_handshake_hash(&self) -> Option<HandshakeHash<D>> {
         match self {
-            NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) => None,
+            NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) | NoiseState::Failed => None,
             NoiseState::Active { handshake_hash, .. } => Some(*handshake_hash),
         }
     }
 
     pub fn get_remote_static_key(&self) -> Option<E::Pk> {
         match self {
-            NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) => None,
+            NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) | NoiseState::Failed => None,
             NoiseState::Active {
                 remote_static_pubkey,
                 ..
@@ -684,65 +654,91 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
     }
 }
 
-#[cfg(all(feature = "x25519", feature = "sha2"))]
-#[test]
-fn nn_splits_on_the_last_message() {
-    type State = NoiseState<cypher::x25519::PrivateKey, cypher::Sha256>;
-    let nn = |init| State::initialize::<32>(HandshakePattern::nn(), init, &[], Keyset::noise_nn());
-    let (mut initiator, mut responder) = (nn(true), nn(false));
-    let (first, _) = initiator.advance_with_payload(&[], b"ping").unwrap();
-    let (last, request) = responder.advance_with_payload(&first, b"pong").unwrap();
-    assert_eq!(request, b"ping");
-    let hash = responder.get_handshake_hash().expect("final write must finish the handshake");
-    let (output, reply) = initiator.advance_with_payload(&last, &[]).unwrap();
-    assert!(output.is_empty());
-    assert_eq!(reply, b"pong");
-    assert_eq!(initiator.get_handshake_hash(), Some(hash));
-    assert_eq!(responder.advance(&[]), Err(NoiseError::HandshakeComplete));
-}
+#[cfg(test)]
+mod test {
+    use super::*;
 
-#[test]
-fn static_key_is_parsed_after_ephemeral() {
-    use cypher::x25519::PrivateKey;
-    use cypher::EcSk;
+    fn nn(initiator: bool) -> NoiseState<cypher::x25519::PrivateKey, cypher::Sha256> {
+        NoiseState::initialize::<32>(HandshakePattern::nn(), initiator, &[], Keyset::noise_nn())
+    }
 
-    use crate::{InitiatorPattern, OneWayPattern};
+    #[test]
+    fn nn_splits_on_the_last_message() {
+        let (mut initiator, mut responder) = (nn(true), nn(false));
+        let (first, _) = initiator.advance_with_payload(&[], b"ping").unwrap();
+        let (last, request) = responder.advance_with_payload(&first, b"pong").unwrap();
+        assert_eq!(request, b"ping");
+        let hash = responder.get_handshake_hash().expect("final write must finish the handshake");
+        let (output, reply) = initiator.advance_with_payload(&last, &[]).unwrap();
+        assert!(output.is_empty());
+        assert_eq!(reply, b"pong");
+        assert_eq!(initiator.get_handshake_hash(), Some(hash));
+        assert_eq!(responder.advance(&[]), Err(NoiseError::HandshakeComplete));
+        assert_eq!(responder.get_handshake_hash(), Some(hash));
+    }
 
-    // `s` follows `e` in one message: unkeyed in IN (`e, s`), keyed in XX (`e, ee, s, es`).
-    for (initiator, responder) in [
-        (InitiatorPattern::Immediately, OneWayPattern::No),
-        (InitiatorPattern::Xmitted, OneWayPattern::Xmitted),
-    ] {
-        let pattern = HandshakePattern {
-            initiator,
-            responder,
-        };
-        let (alice_s, alice_pk) = PrivateKey::generate_keypair();
-        let (bob_s, bob_pk) = PrivateKey::generate_keypair();
-        let party = |is_initiator, s| -> NoiseState<PrivateKey, cypher::Sha256> {
-            let keyset = Keyset {
-                e: None,
-                s: Some(s),
-                re: None,
-                rs: None,
-            };
-            NoiseState::initialize::<32>(pattern, is_initiator, &[], keyset)
-        };
-        let (mut alice, mut bob) = (party(true, alice_s), party(false, bob_s));
+    #[test]
+    fn nn_crypto_failure_is_terminal() {
+        use NoiseError::Encryption;
 
-        // Each side reads exactly `next_read_len()` bytes, as a stream transport does.
-        let mut message = alice.advance(&[]).unwrap();
-        let (mut reader, mut writer) = (&mut bob, &mut alice);
-        while !message.is_empty() {
-            assert_eq!(reader.next_read_len(), message.len());
-            message = reader.advance(&message).unwrap();
-            std::mem::swap(&mut reader, &mut writer);
+        let (mut initiator, mut responder) = (nn(true), nn(false));
+        let first = initiator.advance(&[]).unwrap();
+        let mut reply = nn(false).advance(&first).unwrap();
+
+        *reply.last_mut().unwrap() ^= 1;
+        assert!(matches!(initiator.advance(&reply), Err(Encryption(EncryptionError::ChaCha(_)))));
+        *reply.last_mut().unwrap() ^= 1;
+        assert!(matches!(responder.advance(&[0; 32]), Err(Encryption(EncryptionError::Ecdh(_)))));
+
+        for (mut state, valid_message) in [(initiator, reply), (responder, first)] {
+            assert!(matches!(state, NoiseState::Failed));
+            assert_eq!(state.advance(&valid_message), Err(NoiseError::HandshakeFailed));
         }
+    }
 
-        assert!(alice.get_handshake_hash().is_some());
-        assert_eq!(alice.get_handshake_hash(), bob.get_handshake_hash());
-        assert_eq!(bob.get_remote_static_key(), Some(alice_pk));
-        let bob_sent_static = responder == OneWayPattern::Xmitted;
-        assert_eq!(alice.get_remote_static_key(), bob_sent_static.then_some(bob_pk));
+    #[test]
+    fn static_key_is_parsed_after_ephemeral() {
+        use cypher::x25519::PrivateKey;
+        use cypher::EcSk;
+
+        use crate::{InitiatorPattern, OneWayPattern};
+
+        // `s` follows `e` in one message: unkeyed in IN (`e, s`), keyed in XX (`e, ee, s, es`).
+        for (initiator, responder) in [
+            (InitiatorPattern::Immediately, OneWayPattern::No),
+            (InitiatorPattern::Xmitted, OneWayPattern::Xmitted),
+        ] {
+            let pattern = HandshakePattern {
+                initiator,
+                responder,
+            };
+            let (alice_s, alice_pk) = PrivateKey::generate_keypair();
+            let (bob_s, bob_pk) = PrivateKey::generate_keypair();
+            let party = |is_initiator, s| -> NoiseState<PrivateKey, cypher::Sha256> {
+                let keyset = Keyset {
+                    e: None,
+                    s: Some(s),
+                    re: None,
+                    rs: None,
+                };
+                NoiseState::initialize::<32>(pattern, is_initiator, &[], keyset)
+            };
+            let (mut alice, mut bob) = (party(true, alice_s), party(false, bob_s));
+
+            // Each side reads exactly `next_read_len()` bytes, as a stream transport does.
+            let mut message = alice.advance(&[]).unwrap();
+            let (mut reader, mut writer) = (&mut bob, &mut alice);
+            while !message.is_empty() {
+                assert_eq!(reader.next_read_len(), message.len());
+                message = reader.advance(&message).unwrap();
+                std::mem::swap(&mut reader, &mut writer);
+            }
+
+            assert!(alice.get_handshake_hash().is_some());
+            assert_eq!(alice.get_handshake_hash(), bob.get_handshake_hash());
+            assert_eq!(bob.get_remote_static_key(), Some(alice_pk));
+            let bob_sent_static = responder == OneWayPattern::Xmitted;
+            assert_eq!(alice.get_remote_static_key(), bob_sent_static.then_some(bob_pk));
+        }
     }
 }
