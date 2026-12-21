@@ -28,9 +28,10 @@ impl Role {
     }
 
     fn snow(self, keys: Keyset) -> snow::HandshakeState {
-        let builder = snow::Builder::new(PROTOCOL.parse().unwrap())
-            .prologue(PROLOGUE)
-            .fixed_ephemeral_key_for_testing_only(keys.e.as_slice());
+        let mut builder = snow::Builder::new(PROTOCOL.parse().unwrap()).prologue(PROLOGUE);
+        if let Some(e) = &keys.e {
+            builder = builder.fixed_ephemeral_key_for_testing_only(e.as_slice());
+        }
 
         let state = match self {
             Role::Initiator => builder.build_initiator(),
@@ -126,7 +127,7 @@ fn known_responder_handshake_with_snow() {
             let (snow_s, snow_pk) = PrivateKey::generate_keypair();
 
             let keyset = Keyset {
-                e: PrivateKey::generate_keypair().0,
+                e: None,
                 s: Some(noise_s),
                 re: None,
                 rs: knows_remote(noise_is_initiator).then_some(snow_pk),
