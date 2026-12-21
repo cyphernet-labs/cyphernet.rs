@@ -101,3 +101,78 @@ fn handshake_with_snow() {
         }
     }
 }
+
+/// Patterns in which the responder's static key is known to the initiator in advance.
+#[test]
+fn known_responder_handshake_with_snow() {
+    use cypher::EcSk;
+    use noise::{HandshakePattern, InitiatorPattern, OneWayPattern};
+
+    for (name, initiator) in [
+        ("NK", InitiatorPattern::No),
+        ("XK", InitiatorPattern::Xmitted),
+        ("KK", InitiatorPattern::Known),
+        ("IK", InitiatorPattern::Immediately),
+    ] {
+        let pattern = HandshakePattern {
+            initiator,
+            responder: OneWayPattern::Known,
+        };
+        // The responder knows the initiator's static key in advance only in KK.
+        let knows_remote = |is_initiator| is_initiator || initiator == InitiatorPattern::Known;
+
+        for noise_is_initiator in [true, false] {
+            let (noise_s, noise_pk) = PrivateKey::generate_keypair();
+            let (snow_s, snow_pk) = PrivateKey::generate_keypair();
+
+            let keyset = Keyset {
+                e: PrivateKey::generate_keypair().0,
+                s: Some(noise_s),
+                re: None,
+                rs: knows_remote(noise_is_initiator).then_some(snow_pk),
+            };
+            let mut noise =
+                NoiseState::initialize::<32>(pattern, noise_is_initiator, PROLOGUE, keyset);
+
+            let protocol = format!("Noise_{name}_25519_ChaChaPoly_SHA256");
+            let mut builder = snow::Builder::new(protocol.parse().unwrap())
+                .prologue(PROLOGUE)
+                .local_private_key(snow_s.as_slice());
+            if knows_remote(!noise_is_initiator) {
+                builder = builder.remote_public_key(noise_pk.as_slice());
+            }
+            let mut snow = match noise_is_initiator {
+                true => builder.build_responder(),
+                false => builder.build_initiator(),
+            }
+            .unwrap();
+
+            // The initiator writes first, then each side answers the message of the other.
+            let mut message = [0u8; 1024];
+            let mut input = vec![];
+            if !noise_is_initiator {
+                let len = snow.write_message(&[], &mut message).unwrap();
+                input = message[..len].to_vec();
+            }
+            loop {
+                let output = noise.advance(&input).unwrap();
+                if output.is_empty() {
+                    break;
+                }
+                snow.read_message(&output, &mut [0u8; 1024]).unwrap();
+                if snow.is_handshake_finished() {
+                    break;
+                }
+                let len = snow.write_message(&[], &mut message).unwrap();
+                input = message[..len].to_vec();
+            }
+
+            assert!(snow.is_handshake_finished(), "{name}");
+            assert_eq!(
+                noise.get_handshake_hash().unwrap().as_slice(),
+                snow.get_handshake_hash(),
+                "{name}"
+            );
+        }
+    }
+}
