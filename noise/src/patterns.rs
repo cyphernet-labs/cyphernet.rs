@@ -91,7 +91,7 @@ impl HandshakePattern {
             (InitiatorPattern::Known, OneWayPattern::Xmitted) => &[PreMsgKeyPat::InitiatorStatic],
             (InitiatorPattern::Immediately, OneWayPattern::No) => &[PreMsgKeyPat::Empty],
             (InitiatorPattern::Immediately, OneWayPattern::Known) => {
-                &[PreMsgKeyPat::InitiatorStatic]
+                &[PreMsgKeyPat::ResponderStatic]
             }
             (InitiatorPattern::Immediately, OneWayPattern::Xmitted) => &[PreMsgKeyPat::Empty],
         }
