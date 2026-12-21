@@ -190,7 +190,7 @@ impl HandshakePattern {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq)]
 pub struct Keyset<E: Ecdh> {
     pub e: Option<E>,
     pub s: Option<E>,

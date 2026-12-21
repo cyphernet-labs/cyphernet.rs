@@ -58,7 +58,7 @@ impl WithTruncated for SharedSecret {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Eq, PartialEq, Default)]
 pub struct CipherState {
     k: Option<SharedSecret>,
     n: NoiseNonce,
@@ -131,7 +131,7 @@ impl CipherState {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq)]
 pub struct SymmetricState<D: Digest> {
     cipher: CipherState,
     ck: ChainingKey<D>,
@@ -241,7 +241,7 @@ impl<D: Digest> SymmetricState<D> {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq)]
 pub struct HandshakeState<E: Ecdh, D: Digest> {
     state: SymmetricState<D>,
     is_initiator: bool,
@@ -547,7 +547,7 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq)]
 pub enum NoiseState<E: Ecdh, D: Digest> {
     AwaitWrite(HandshakeState<E, D>),
     Handshake(HandshakeState<E, D>),
