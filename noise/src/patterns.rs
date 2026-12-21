@@ -45,7 +45,7 @@ pub enum OneWayPattern {
     #[display("X")]
     Xmitted,
 
-    #[display("L")]
+    #[display("K")]
     Known,
 }
 
