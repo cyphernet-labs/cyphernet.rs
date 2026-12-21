@@ -425,10 +425,11 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                         }
                         MessagePattern::S => {
                             debug_assert!(self.keyset.rs.is_none());
-                            let next_pos = match self.state.cipher.has_key() {
-                                true => D::OUTPUT_LEN + 16,
-                                false => D::OUTPUT_LEN,
+                            let len = match self.state.cipher.has_key() {
+                                true => E::Pk::COMPRESSED_LEN + 16,
+                                false => E::Pk::COMPRESSED_LEN,
                             };
+                            let next_pos = pos + len;
                             let temp = self.state.decrypt_and_hash(&message[pos..next_pos])?;
                             self.keyset.rs = Some(E::Pk::from_pk_compressed_slice(&temp)?);
                             pos = next_pos;
@@ -479,20 +480,29 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
             return 0;
         }
         let mut pos = 0;
+        let mut had_key = self.state.cipher.has_key();
         let seq = self.read_message_patterns[0];
         for pat in seq {
             match pat {
                 MessagePattern::E => {
                     pos += E::Pk::COMPRESSED_LEN;
                 }
-                MessagePattern::S if self.state.cipher.has_key() => {
-                    pos += D::OUTPUT_LEN + 16;
+                MessagePattern::S if had_key => {
+                    pos += E::Pk::COMPRESSED_LEN + 16;
                 }
                 MessagePattern::S => {
-                    pos += D::OUTPUT_LEN;
+                    pos += E::Pk::COMPRESSED_LEN;
                 }
-                _ => {}
+                MessagePattern::EE
+                | MessagePattern::ES
+                | MessagePattern::SE
+                | MessagePattern::SS => {
+                    had_key = true;
+                }
             }
+        }
+        if had_key {
+            pos += 16;
         }
         pos
     }
