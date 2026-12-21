@@ -337,6 +337,8 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 for pat in seq {
                     match pat {
                         MessagePattern::E => {
+                            debug_assert!(self.keyset.e.is_none());
+
                             let (e, pubkey) = E::generate_keypair();
                             let pk = pubkey.to_pk_compressed();
                             message_buffer.extend(pk.as_ref());
@@ -479,20 +481,29 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
             return 0;
         }
         let mut pos = 0;
+        let mut had_key = self.state.cipher.has_key();
         let seq = self.read_message_patterns[0];
         for pat in seq {
             match pat {
                 MessagePattern::E => {
                     pos += E::Pk::COMPRESSED_LEN;
                 }
-                MessagePattern::S if self.state.cipher.has_key() => {
-                    pos += D::OUTPUT_LEN + 16;
+                MessagePattern::S if had_key => {
+                    pos += E::Pk::COMPRESSED_LEN + 16;
                 }
                 MessagePattern::S => {
-                    pos += D::OUTPUT_LEN;
+                    pos += E::Pk::COMPRESSED_LEN;
                 }
-                _ => {}
+                MessagePattern::EE
+                | MessagePattern::ES
+                | MessagePattern::SE
+                | MessagePattern::SS => {
+                    had_key = true;
+                }
             }
+        }
+        if had_key {
+            pos += 16;
         }
         pos
     }
