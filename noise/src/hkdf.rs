@@ -106,9 +106,54 @@ pub(crate) fn hkdf_3<D: Digest>(
 #[cfg(test)]
 mod test {
     use amplify::hex::FromHex;
-    use cypher::Sha256;
+    use blake2::digest::FixedOutput;
+    use blake2::{Blake2b512, Blake2s256, Digest as _};
+    use cypher::{Digest, Sha256};
+    use sha2::Sha512;
 
     use super::{hkdf_2, hkdf_3, hmac_hash};
+
+    #[derive(Clone, Default)]
+    struct TestSha512(Sha512);
+
+    impl Digest for TestSha512 {
+        const DIGEST_NAME: &'static str = "SHA512";
+        const OUTPUT_LEN: usize = 64;
+        const BLOCK_LEN: usize = 128;
+        type Output = [u8; 64];
+
+        fn new() -> Self { Self(Sha512::new()) }
+        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestBlake2s(Blake2s256);
+
+    impl Digest for TestBlake2s {
+        const DIGEST_NAME: &'static str = "BLAKE2s";
+        const OUTPUT_LEN: usize = 32;
+        const BLOCK_LEN: usize = 64;
+        type Output = [u8; 32];
+
+        fn new() -> Self { Self(Blake2s256::new()) }
+        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestBlake2b(Blake2b512);
+
+    impl Digest for TestBlake2b {
+        const DIGEST_NAME: &'static str = "BLAKE2b";
+        const OUTPUT_LEN: usize = 64;
+        const BLOCK_LEN: usize = 128;
+        type Output = [u8; 64];
+
+        fn new() -> Self { Self(Blake2b512::new()) }
+        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
+    }
 
     // Test with SHA-256 and zero-length salt/info
     // Our implementation uses a zero-length info field and returns the first 64
@@ -134,5 +179,89 @@ mod test {
         assert_eq!((o1, o2), (t1, t2));
         let prk = hmac_hash::<Sha256>([0u8; 32], [&ikm]);
         assert_eq!(o3, hmac_hash::<Sha256>(prk, [&o2[..], &[3u8][..]]));
+    }
+
+    #[test]
+    fn rfc_4231_hmac_sha256_and_sha512_vectors() {
+        // Test Case 1: key shorter than block size (20 bytes).
+        let key1 = [0x0bu8; 20];
+        let data1 = b"Hi There";
+        assert_eq!(
+            hmac_hash::<Sha256>(key1, [data1]).to_vec(),
+            Vec::<u8>::from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+                .unwrap()
+        );
+        assert_eq!(
+            hmac_hash::<TestSha512>(key1, [data1]).to_vec(),
+            Vec::<u8>::from_hex(
+                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+            )
+            .unwrap()
+        );
+
+        // Test Case 2: ASCII key "Jefe".
+        assert_eq!(
+            hmac_hash::<Sha256>(b"Jefe", [b"what do ya want for nothing?"]).to_vec(),
+            Vec::<u8>::from_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+                .unwrap()
+        );
+
+        // Test Case 6: 131-byte key (> 64-byte SHA-256 block AND > 128-byte SHA-512 block).
+        let key6 = [0xaau8; 131];
+        let data6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            hmac_hash::<Sha256>(key6, [data6]).to_vec(),
+            Vec::<u8>::from_hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+                .unwrap()
+        );
+        assert_eq!(
+            hmac_hash::<TestSha512>(key6, [data6]).to_vec(),
+            Vec::<u8>::from_hex(
+                "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+            )
+            .unwrap()
+        );
+
+        // Exact block-size keys (64 and 128 bytes) and multi-chunk input concatenation.
+        let exact_64 = [0x5au8; 64];
+        let exact_128 = [0x5au8; 128];
+        let single_256 = hmac_hash::<Sha256>(exact_64, [b"chunk1-chunk2-chunk3".as_slice()]);
+        let split_256 = hmac_hash::<Sha256>(exact_64, [
+            b"chunk1-".as_slice(),
+            b"chunk2".as_slice(),
+            b"-chunk3".as_slice(),
+        ]);
+        assert_eq!(single_256, split_256);
+
+        let single_512 = hmac_hash::<TestSha512>(exact_128, [b"chunk1-chunk2".as_slice()]);
+        let split_512 =
+            hmac_hash::<TestSha512>(exact_128, [b"chunk1-".as_slice(), b"chunk2".as_slice()]);
+        assert_eq!(single_512, split_512);
+    }
+
+    fn assert_noise_hkdf_spec<D: Digest>(ck: D::Output) {
+        for ikm in [&b""[..], &b"shared-dh-secret-material"[..], &[0xffu8; 96][..]] {
+            let (k1, k2) = hkdf_2::<D>(ck, ikm);
+            let (o1, o2, o3) = hkdf_3::<D>(ck, ikm);
+            assert_eq!(k1, o1);
+            assert_eq!(k2, o2);
+            assert!(o1 != o2);
+            assert!(o2 != o3);
+            assert!(o1 != o3);
+
+            // Noise §4.3 step-by-step definition:
+            let temp_key = hmac_hash::<D>(ck, [ikm]);
+            assert_eq!(o1, hmac_hash::<D>(temp_key, [&[0x01u8][..]]));
+            assert_eq!(o2, hmac_hash::<D>(temp_key, [o1.as_ref(), &[0x02u8][..]]));
+            assert_eq!(o3, hmac_hash::<D>(temp_key, [o2.as_ref(), &[0x03u8][..]]));
+        }
+    }
+
+    #[test]
+    fn hkdf_matches_noise_spec_for_all_four_standard_hashes() {
+        assert_noise_hkdf_spec::<Sha256>([0x11; 32]);
+        assert_noise_hkdf_spec::<TestBlake2s>([0x22; 32]);
+        assert_noise_hkdf_spec::<TestSha512>([0x33; 64]);
+        assert_noise_hkdf_spec::<TestBlake2b>([0x44; 64]);
     }
 }

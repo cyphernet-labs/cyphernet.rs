@@ -90,13 +90,107 @@ pub(crate) fn rekey(k: SharedSecret) -> SharedSecret {
 
 #[cfg(test)]
 mod test {
+    use amplify::hex::FromHex;
+    use chacha20poly1305::aead::{Aead, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
     use super::*;
+
+    #[test]
+    fn chacha_nonce_follows_noise_spec_le64_layout() {
+        // Noise §12.2: 96-bit nonce is 32 bits of zeros followed by little-endian 64-bit `n`.
+        assert_eq!(_nonce(0).as_slice(), &[0u8; 12]);
+        assert_eq!(_nonce(1).as_slice(), &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(_nonce(0x0102_0304_0506_0708).as_slice(), &[
+            0, 0, 0, 0, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01
+        ]);
+        assert_eq!(_nonce(u64::MAX).as_slice(), &[
+            0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+        ]);
+    }
+
+    #[test]
+    fn chachapoly_encrypt_decrypt_and_rfc8439_consistency() {
+        let key: SharedSecret = core::array::from_fn(|i| i as u8);
+        let nonce = 0x0706_0504_0302_0100u64;
+        let aad = b"Noise_XX_25519_ChaChaPoly_SHA256";
+        let plaintext = b"Ladies and Gentlemen of the class of '99";
+
+        let ct = encrypt(key, nonce, aad, plaintext).unwrap();
+        assert_eq!(ct.len(), plaintext.len() + 16);
+
+        let mut expected_nonce = [0u8; 12];
+        expected_nonce[4..].copy_from_slice(&nonce.to_le_bytes());
+        let expected_ct = ChaCha20Poly1305::new((&key).into())
+            .encrypt(Nonce::from_slice(&expected_nonce), Payload {
+                msg: plaintext,
+                aad,
+            })
+            .unwrap();
+        assert_eq!(ct, expected_ct);
+
+        let decrypted = decrypt(key, nonce, aad, &ct).unwrap();
+        assert_eq!(decrypted, plaintext);
+
+        // Known deterministic vector for k = [0..32], n = 0, ad = b"", pt = b""
+        let empty_ct = encrypt(key, 0, &[], &[]).unwrap();
+        assert_eq!(empty_ct, Vec::<u8>::from_hex("10324f800a160bd9a1794255be7ec29d").unwrap());
+        assert!(decrypt(key, 0, &[], &empty_ct).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chachapoly_authenticates_key_nonce_ad_ciphertext_and_tag() {
+        let key = [0x55; 32];
+        let nonce = 7;
+        let aad = b"associated-data";
+        let plaintext = b"authenticated payload";
+        let ct = encrypt(key, nonce, aad, plaintext).unwrap();
+
+        // Wrong key
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        assert!(matches!(decrypt(wrong_key, nonce, aad, &ct), Err(EncryptionError::ChaCha(_))));
+
+        // Wrong nonce
+        assert!(matches!(decrypt(key, nonce + 1, aad, &ct), Err(EncryptionError::ChaCha(_))));
+
+        // Wrong or empty AD
+        assert!(matches!(
+            decrypt(key, nonce, b"associated-datb", &ct),
+            Err(EncryptionError::ChaCha(_))
+        ));
+        assert!(matches!(decrypt(key, nonce, &[], &ct), Err(EncryptionError::ChaCha(_))));
+
+        // 1-bit flip in ciphertext body and in 16-byte Poly1305 tag
+        for idx in [0, plaintext.len() / 2, plaintext.len() - 1, plaintext.len(), ct.len() - 1] {
+            let mut tampered = ct.clone();
+            tampered[idx] ^= 0x80;
+            assert!(matches!(decrypt(key, nonce, aad, &tampered), Err(EncryptionError::ChaCha(_))));
+        }
+
+        // Truncated ciphertexts (including shorter than 16-byte tag) and trailing byte
+        for len in [0, 1, 15, ct.len() - 1] {
+            assert!(matches!(
+                decrypt(key, nonce, aad, &ct[..len]),
+                Err(EncryptionError::ChaCha(_))
+            ));
+        }
+        let mut extended = ct;
+        extended.push(0);
+        assert!(matches!(decrypt(key, nonce, aad, &extended), Err(EncryptionError::ChaCha(_))));
+    }
 
     #[test]
     fn rekey_truncates_aead_tag_to_32_bytes() {
         let k = [0x42; 32];
         let full = encrypt(k, u64::MAX, &[], &[0u8; 32]).unwrap();
         assert_eq!(full.len(), 48);
-        assert_eq!(rekey(k), full[..32]);
+        let k1 = rekey(k);
+        assert_eq!(k1, full[..32]);
+        assert_ne!(k1, k);
+        assert_eq!(rekey(k), k1);
+        let k2 = rekey(k1);
+        assert_ne!(k2, k1);
+        assert_ne!(k2, k);
     }
 }
