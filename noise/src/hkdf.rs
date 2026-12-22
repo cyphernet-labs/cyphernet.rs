@@ -99,7 +99,7 @@ pub(crate) fn hkdf_3<D: Digest>(
     // Sets output3 = HMAC-HASH(temp_key, output2 || byte(0x03)).
     let output3 = hmac_hash::<D>(temp_key, [output2.as_ref(), &[3][..]]);
 
-    (output1, output3, output2)
+    (output1, output2, output3)
 }
 
 // Appendix A.  Test Vectors
@@ -108,7 +108,7 @@ mod test {
     use amplify::hex::FromHex;
     use cypher::Sha256;
 
-    use super::hkdf_2;
+    use super::{hkdf_2, hkdf_3, hmac_hash};
 
     // Test with SHA-256 and zero-length salt/info
     // Our implementation uses a zero-length info field and returns the first 64
@@ -122,6 +122,17 @@ mod test {
         let mut calculated_okm = t1.to_vec();
         calculated_okm.extend_from_slice(&t2);
         calculated_okm.truncate(42);
-        assert_eq!(calculated_okm, Vec::<u8>::from_hex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8").unwrap());
+        assert_eq!(
+            calculated_okm,
+            Vec::<u8>::from_hex(
+                "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+            )
+            .unwrap()
+        );
+
+        let (o1, o2, o3) = hkdf_3::<Sha256>([0u8; 32], &ikm);
+        assert_eq!((o1, o2), (t1, t2));
+        let prk = hmac_hash::<Sha256>([0u8; 32], [&ikm]);
+        assert_eq!(o3, hmac_hash::<Sha256>(prk, [&o2[..], &[3u8][..]]));
     }
 }
