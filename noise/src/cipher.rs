@@ -84,6 +84,19 @@ pub(crate) fn rekey(k: SharedSecret) -> SharedSecret {
 
     let key = encrypt(k, u64::MAX, &[], &[0u8; 32]).expect("error re-keying");
     let mut buf = [0u8; 32];
-    buf.copy_from_slice(&key);
+    buf.copy_from_slice(&key[..32]);
     buf
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn rekey_truncates_aead_tag_to_32_bytes() {
+        let k = [0x42; 32];
+        let full = encrypt(k, u64::MAX, &[], &[0u8; 32]).unwrap();
+        assert_eq!(full.len(), 48);
+        assert_eq!(rekey(k), full[..32]);
+    }
 }
