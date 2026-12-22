@@ -357,12 +357,11 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 for pat in seq {
                     match pat {
                         MessagePattern::E => {
-                            let (e, pubkey) = E::generate_keypair();
+                            let pubkey = self.keyset.e.to_pk()?;
                             let pk = pubkey.to_pk_compressed();
                             message_buffer.extend(pk.as_ref());
 
                             self.state.mix_hash(pk);
-                            self.keyset.e = e;
                         }
                         MessagePattern::S => {
                             let s = self.keyset.expect_s().to_pk()?.to_pk_compressed();
@@ -740,4 +739,26 @@ fn static_key_is_parsed_after_ephemeral() {
         let bob_sent_static = responder == OneWayPattern::Xmitted;
         assert_eq!(alice.get_remote_static_key(), bob_sent_static.then_some(bob_pk));
     }
+}
+
+#[test]
+fn uses_provided_local_ephemeral_key() {
+    use cypher::x25519::PrivateKey;
+    use cypher::EcSk;
+
+    let (e, e_pk) = PrivateKey::generate_keypair();
+    let keyset = Keyset {
+        e,
+        s: None,
+        re: None,
+        rs: None,
+    };
+    let mut initiator = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+        HandshakePattern::nn(),
+        true,
+        &[],
+        keyset,
+    );
+    let first = initiator.advance(&[]).unwrap();
+    assert_eq!(first.as_slice(), e_pk.to_pk_compressed().as_ref());
 }
