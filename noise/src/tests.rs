@@ -126,3 +126,67 @@ fn truncated_handshake_messages_return_error() {
         }
     }
 }
+
+#[test]
+fn enforces_65535_max_message_length() {
+    use cypher::x25519::PrivateKey;
+
+    let mut sender = CipherState::new();
+    let mut receiver = CipherState::new();
+    sender.initialize_key([0x22; 32]);
+    receiver.initialize_key([0x22; 32]);
+
+    // Keyed transport: 65519 + 16 == 65535 succeeds; 65520 + 16 == 65536 fails without advancing n.
+    assert_eq!(
+        sender.encrypt_with_ad(&[], &[0xAB; 65520]),
+        Err(EncryptionError::ExceedingMaxLength(65536))
+    );
+    assert_eq!(sender.nonce(), 0);
+    let max_ct = sender.encrypt_with_ad(&[], &[0xAB; 65519]).unwrap();
+    assert_eq!(max_ct.len(), 65535);
+    assert_eq!(sender.nonce(), 1);
+
+    assert_eq!(
+        receiver.decrypt_with_ad(&[], &[0u8; 65536]),
+        Err(EncryptionError::ExceedingMaxLength(65536))
+    );
+    assert_eq!(receiver.nonce(), 0);
+    let max_pt = receiver.decrypt_with_ad(&[], &max_ct).unwrap();
+    assert_eq!(max_pt.len(), 65519);
+    assert_eq!(receiver.nonce(), 1);
+
+    // Handshake: NN act 1 has 32-byte `e`, so 65503-byte payload == 65535 succeeds, 65504 fails.
+    let nn_party = |is_initiator| {
+        NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+            HandshakePattern::nn(),
+            is_initiator,
+            &[],
+            keyset(None, None),
+        )
+    };
+
+    assert_eq!(
+        nn_party(true).advance_with_payload(&[], &[0xCD; 65504]),
+        Err(NoiseError::Encryption(EncryptionError::ExceedingMaxLength(65536)))
+    );
+    let mut alice = nn_party(true);
+    let (act1, _) = alice.advance_with_payload(&[], &[0xCD; 65503]).unwrap();
+    assert_eq!(act1.len(), 65535);
+
+    assert_eq!(
+        nn_party(false).advance_with_payload(&[0u8; 65536], &[]),
+        Err(NoiseError::Encryption(EncryptionError::ExceedingMaxLength(65536)))
+    );
+    // NN act 2 has 32-byte `e` + 16-byte tag = 48 bytes overhead: 65488 fails, 65487 succeeds.
+    assert_eq!(
+        nn_party(false).advance_with_payload(&act1, &[0xEF; 65488]),
+        Err(NoiseError::Encryption(EncryptionError::ExceedingMaxLength(65536)))
+    );
+    let mut bob = nn_party(false);
+    let (act2, recv1) = bob.advance_with_payload(&act1, &[0xEF; 65487]).unwrap();
+    assert_eq!(recv1.len(), 65503);
+    assert_eq!(act2.len(), 65535);
+    let (out, recv2) = alice.advance_with_payload(&act2, &[]).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(recv2.len(), 65487);
+}

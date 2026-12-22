@@ -30,7 +30,10 @@ use crate::hkdf::{hkdf_2, hkdf_3};
 use crate::patterns::{HandshakePattern, Keyset, MessagePattern};
 use crate::{ChainingKey, HandshakeHash, NoiseNonce};
 
-trait WithTruncated {
+pub(crate) const MAX_MSG_LEN: usize = 65535;
+const TAG_LEN: usize = 16;
+
+pub(crate) trait WithTruncated {
     fn with_truncated(temp_key: impl AsRef<[u8]>) -> Self;
 }
 
@@ -80,6 +83,10 @@ impl CipherState {
         ad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
+        let msg_len = plaintext.len().saturating_add(if self.k.is_some() { TAG_LEN } else { 0 });
+        if msg_len > MAX_MSG_LEN {
+            return Err(EncryptionError::ExceedingMaxLength(msg_len));
+        }
         if let Some(k) = self.k {
             if self.n == u64::MAX {
                 return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
@@ -97,6 +104,9 @@ impl CipherState {
         ad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
+        if ciphertext.len() > MAX_MSG_LEN {
+            return Err(EncryptionError::ExceedingMaxLength(ciphertext.len()));
+        }
         if let Some(k) = self.k {
             if self.n == u64::MAX {
                 return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
@@ -327,6 +337,10 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
     fn write_message(&mut self, payload: &[u8]) -> Result<HandshakeAct, EncryptionError> {
         match self.write_message_patterns.pop_front() {
             Some(seq) => {
+                let msg_len = self.pattern_overhead_len(seq).saturating_add(payload.len());
+                if msg_len > MAX_MSG_LEN {
+                    return Err(EncryptionError::ExceedingMaxLength(msg_len));
+                }
                 let mut message_buffer = Vec::<u8>::new();
                 // 1. Fetches and deletes the next message pattern from message_patterns, then
                 // sequentially processes each token from the message pattern:
@@ -396,6 +410,9 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
     fn read_message(&mut self, message: &[u8]) -> Result<HandshakeAct, EncryptionError> {
         match self.read_message_patterns.pop_front() {
             Some(seq) => {
+                if message.len() > MAX_MSG_LEN {
+                    return Err(EncryptionError::ExceedingMaxLength(message.len()));
+                }
                 let mut payload_buffer = Vec::new();
                 let mut pos = 0usize;
 
@@ -487,19 +504,19 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
 
     /// Provides information about next message length which should be read from a network stream.
     fn next_read_len(&self) -> usize {
-        if self.read_message_patterns.is_empty() {
-            return 0;
-        }
+        self.read_message_patterns.front().map_or(0, |seq| self.pattern_overhead_len(seq))
+    }
+
+    fn pattern_overhead_len(&self, seq: &[MessagePattern]) -> usize {
         let mut pos = 0;
         let mut had_key = self.state.cipher.has_key();
-        let seq = self.read_message_patterns[0];
         for pat in seq {
             match pat {
                 MessagePattern::E => {
                     pos += E::Pk::COMPRESSED_LEN;
                 }
                 MessagePattern::S if had_key => {
-                    pos += E::Pk::COMPRESSED_LEN + 16;
+                    pos += E::Pk::COMPRESSED_LEN + TAG_LEN;
                 }
                 MessagePattern::S => {
                     pos += E::Pk::COMPRESSED_LEN;
@@ -513,7 +530,7 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
             }
         }
         if had_key {
-            pos += 16;
+            pos += TAG_LEN;
         }
         pos
     }
