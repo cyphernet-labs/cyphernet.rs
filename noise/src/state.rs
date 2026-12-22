@@ -81,10 +81,13 @@ impl CipherState {
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
         if let Some(k) = self.k {
+            if self.n == u64::MAX {
+                return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
+            }
             // If k is non-empty returns ENCRYPT(k, n++, ad, plaintext).
-            let ciphertext = encrypt(k, self.n, ad, plaintext);
+            let ciphertext = encrypt(k, self.n, ad, plaintext)?;
             self.n += 1;
-            ciphertext
+            Ok(ciphertext)
         } else {
             Ok(plaintext.to_vec())
         }
@@ -95,6 +98,9 @@ impl CipherState {
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
         if let Some(k) = self.k {
+            if self.n == u64::MAX {
+                return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
+            }
             // If k is non-empty returns DECRYPT(k, n++, ad, ciphertext).
             // If an authentication failure occurs in DECRYPT() then n is not incremented and an
             // error is signaled to the caller.
