@@ -30,6 +30,8 @@ mod patterns;
 mod cipher;
 mod hkdf;
 mod state;
+#[cfg(test)]
+mod tests;
 
 pub use patterns::{HandshakePattern, InitiatorPattern, Keyset, OneWayPattern};
 pub use state::{CipherState, NoiseState};

@@ -45,7 +45,7 @@ pub enum OneWayPattern {
     #[display("X")]
     Xmitted,
 
-    #[display("L")]
+    #[display("K")]
     Known,
 }
 
@@ -91,7 +91,7 @@ impl HandshakePattern {
             (InitiatorPattern::Known, OneWayPattern::Xmitted) => &[PreMsgKeyPat::InitiatorStatic],
             (InitiatorPattern::Immediately, OneWayPattern::No) => &[PreMsgKeyPat::Empty],
             (InitiatorPattern::Immediately, OneWayPattern::Known) => {
-                &[PreMsgKeyPat::InitiatorStatic]
+                &[PreMsgKeyPat::ResponderStatic]
             }
             (InitiatorPattern::Immediately, OneWayPattern::Xmitted) => &[PreMsgKeyPat::Empty],
         }
@@ -253,4 +253,170 @@ pub enum MessagePattern {
     #[display("ss")]
     SS,
     // TODO: Support PSK pattern
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    const ALL_PATTERNS: [(&str, InitiatorPattern, OneWayPattern); 12] = [
+        ("NN", InitiatorPattern::No, OneWayPattern::No),
+        ("NK", InitiatorPattern::No, OneWayPattern::Known),
+        ("NX", InitiatorPattern::No, OneWayPattern::Xmitted),
+        ("XN", InitiatorPattern::Xmitted, OneWayPattern::No),
+        ("XK", InitiatorPattern::Xmitted, OneWayPattern::Known),
+        ("XX", InitiatorPattern::Xmitted, OneWayPattern::Xmitted),
+        ("KN", InitiatorPattern::Known, OneWayPattern::No),
+        ("KK", InitiatorPattern::Known, OneWayPattern::Known),
+        ("KX", InitiatorPattern::Known, OneWayPattern::Xmitted),
+        ("IN", InitiatorPattern::Immediately, OneWayPattern::No),
+        ("IK", InitiatorPattern::Immediately, OneWayPattern::Known),
+        ("IX", InitiatorPattern::Immediately, OneWayPattern::Xmitted),
+    ];
+
+    #[test]
+    fn display_formatting_matches_noise_spec() {
+        assert_eq!(InitiatorPattern::No.to_string(), "N");
+        assert_eq!(InitiatorPattern::Xmitted.to_string(), "X");
+        assert_eq!(InitiatorPattern::Known.to_string(), "K");
+        assert_eq!(InitiatorPattern::Immediately.to_string(), "I");
+
+        assert_eq!(OneWayPattern::No.to_string(), "N");
+        assert_eq!(OneWayPattern::Xmitted.to_string(), "X");
+        assert_eq!(OneWayPattern::Known.to_string(), "K");
+
+        assert_eq!(PreMsgKeyPat::InitiatorStatic.to_string(), "-> s");
+        assert_eq!(PreMsgKeyPat::ResponderStatic.to_string(), "<- s");
+        assert_eq!(PreMsgKeyPat::Empty.to_string(), "");
+
+        assert_eq!(MessagePattern::E.to_string(), "e");
+        assert_eq!(MessagePattern::S.to_string(), "s");
+        assert_eq!(MessagePattern::EE.to_string(), "ee");
+        assert_eq!(MessagePattern::ES.to_string(), "es");
+        assert_eq!(MessagePattern::SE.to_string(), "se");
+        assert_eq!(MessagePattern::SS.to_string(), "ss");
+
+        assert_eq!(HandshakePattern::nn().to_string(), "NN");
+        for (expected, initiator, responder) in ALL_PATTERNS {
+            let pat = HandshakePattern {
+                initiator,
+                responder,
+            };
+            assert_eq!(pat.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn all_twelve_fundamental_patterns_match_noise_section_7_5() {
+        use MessagePattern::{E, EE, ES, S, SE, SS};
+        use PreMsgKeyPat::{Empty, InitiatorStatic, ResponderStatic};
+
+        #[allow(clippy::type_complexity)]
+        let spec_table: [(
+            &str,
+            &[PreMsgKeyPat],
+            &[&[MessagePattern]],
+            &[&[MessagePattern]],
+        ); 12] = [
+            ("NN", &[Empty], &[&[E]], &[&[E, EE]]),
+            ("NK", &[ResponderStatic], &[&[E, ES]], &[&[E, EE]]),
+            ("NX", &[Empty], &[&[E]], &[&[E, EE, S, ES]]),
+            ("XN", &[Empty], &[&[E], &[S, SE]], &[&[E, EE]]),
+            ("XK", &[ResponderStatic], &[&[E, ES], &[S, SE]], &[&[E, EE]]),
+            ("XX", &[Empty], &[&[E], &[S, SE]], &[&[E, EE, S, ES]]),
+            ("KN", &[InitiatorStatic], &[&[E]], &[&[E, EE, SE]]),
+            ("KK", &[InitiatorStatic, ResponderStatic], &[&[E, ES, SS]], &[&[E, EE, SE]]),
+            ("KX", &[InitiatorStatic], &[&[E]], &[&[E, EE, SE, S, ES]]),
+            ("IN", &[Empty], &[&[E, S]], &[&[E, EE, SE]]),
+            ("IK", &[ResponderStatic], &[&[E, ES, S, SS]], &[&[E, EE, SE]]),
+            ("IX", &[Empty], &[&[E, S]], &[&[E, EE, SE, S, ES]]),
+        ];
+
+        for ((name, initiator, responder), (spec_name, pre, init_msgs, resp_msgs)) in
+            ALL_PATTERNS.into_iter().zip(spec_table)
+        {
+            assert_eq!(name, spec_name);
+            let pat = HandshakePattern {
+                initiator,
+                responder,
+            };
+            assert_eq!(pat.pre_messages(), pre, "{name} pre-messages");
+            assert_eq!(pat.message_patterns(true), init_msgs, "{name} initiator patterns");
+            assert_eq!(pat.message_patterns(false), resp_msgs, "{name} responder patterns");
+        }
+    }
+
+    #[test]
+    fn pattern_validity_and_role_symmetry_invariants() {
+        for (name, initiator, responder) in ALL_PATTERNS {
+            let pat = HandshakePattern {
+                initiator,
+                responder,
+            };
+            let init_w = pat.message_patterns(true);
+            let resp_w = pat.message_patterns(false);
+
+            // Role symmetry: initiator writes 1 or 2 acts, responder writes 1 act.
+            let expected_init_acts = usize::from(initiator == InitiatorPattern::Xmitted) + 1;
+            assert_eq!(init_w.len(), expected_init_acts, "{name}");
+            assert_eq!(resp_w.len(), 1, "{name}");
+
+            // Track key availability through pre-messages and alternating acts (Noise §7.3).
+            let mut init_e = false;
+            let mut resp_e = false;
+            let mut init_s_known = pat.pre_messages().contains(&PreMsgKeyPat::InitiatorStatic);
+            let mut resp_s_known = pat.pre_messages().contains(&PreMsgKeyPat::ResponderStatic);
+            let mut init_s_sent = false;
+            let mut resp_s_sent = false;
+
+            assert_eq!(init_s_known, initiator == InitiatorPattern::Known, "{name}");
+            assert_eq!(resp_s_known, responder == OneWayPattern::Known, "{name}");
+
+            let mut acts = Vec::new();
+            acts.push((true, init_w[0]));
+            acts.push((false, resp_w[0]));
+            if init_w.len() == 2 {
+                acts.push((true, init_w[1]));
+            }
+
+            for (from_initiator, seq) in acts {
+                for token in seq {
+                    match (from_initiator, token) {
+                        (true, MessagePattern::E) => {
+                            assert!(!init_e, "{name}: duplicate initiator e");
+                            init_e = true;
+                        }
+                        (false, MessagePattern::E) => {
+                            assert!(!resp_e, "{name}: duplicate responder e");
+                            resp_e = true;
+                        }
+                        (true, MessagePattern::S) => {
+                            assert!(!init_s_known && !init_s_sent, "{name}: redundant initiator s");
+                            init_s_known = true;
+                            init_s_sent = true;
+                        }
+                        (false, MessagePattern::S) => {
+                            assert!(!resp_s_known && !resp_s_sent, "{name}: redundant responder s");
+                            resp_s_known = true;
+                            resp_s_sent = true;
+                        }
+                        (_, MessagePattern::EE) => assert!(init_e && resp_e, "{name}: ee"),
+                        (_, MessagePattern::ES) => assert!(init_e && resp_s_known, "{name}: es"),
+                        (_, MessagePattern::SE) => assert!(init_s_known && resp_e, "{name}: se"),
+                        (_, MessagePattern::SS) => {
+                            assert!(init_s_known && resp_s_known, "{name}: ss");
+                        }
+                    }
+                }
+            }
+
+            assert!(init_e && resp_e, "{name}: both parties must send ephemeral keys");
+            assert_eq!(
+                init_s_sent,
+                matches!(initiator, InitiatorPattern::Xmitted | InitiatorPattern::Immediately),
+                "{name}"
+            );
+            assert_eq!(resp_s_sent, responder == OneWayPattern::Xmitted, "{name}");
+        }
+    }
 }

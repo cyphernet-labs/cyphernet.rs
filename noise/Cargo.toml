@@ -21,6 +21,13 @@ amplify = { workspace = true }
 # Stream symmetric encoders
 chacha20poly1305 = { version = "0.10.1" }
 
+[dev-dependencies]
+blake2 = "0.10"
+cyphergraphy = { workspace = true, features = ["x25519", "keygen_25519", "sha2"] }
+ec25519 = { version = "0.1.0", default-features = false, features = ["x25519", "random"] }
+sha2 = "0.10.6"
+snow = "0.9.7"
+
 [features]
 # Elliptic curves
 x25519 = ["cyphergraphy/x25519", "cyphergraphy/keygen_25519"]
