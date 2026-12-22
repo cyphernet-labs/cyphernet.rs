@@ -420,7 +420,10 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                             debug_assert!(self.keyset.re.is_none());
 
                             let next_pos = pos + E::Pk::COMPRESSED_LEN;
-                            let re = E::Pk::from_pk_compressed_slice(&message[pos..next_pos])?;
+                            let slice = message
+                                .get(pos..next_pos)
+                                .ok_or_else(cypher::EcPkInvalid::default)?;
+                            let re = E::Pk::from_pk_compressed_slice(slice)?;
                             pos = next_pos;
 
                             self.state.mix_hash(re.to_pk_compressed());
@@ -428,12 +431,20 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                         }
                         MessagePattern::S => {
                             debug_assert!(self.keyset.rs.is_none());
-                            let len = match self.state.cipher.has_key() {
+                            let has_key = self.state.cipher.has_key();
+                            let len = match has_key {
                                 true => E::Pk::COMPRESSED_LEN + 16,
                                 false => E::Pk::COMPRESSED_LEN,
                             };
                             let next_pos = pos + len;
-                            let temp = self.state.decrypt_and_hash(&message[pos..next_pos])?;
+                            let slice =
+                                message.get(pos..next_pos).ok_or_else(|| match has_key {
+                                    true => EncryptionError::ChaCha(chacha20poly1305::aead::Error),
+                                    false => {
+                                        EncryptionError::InvalidPk(cypher::EcPkInvalid::default())
+                                    }
+                                })?;
+                            let temp = self.state.decrypt_and_hash(slice)?;
                             self.keyset.rs = Some(E::Pk::from_pk_compressed_slice(&temp)?);
                             pos = next_pos;
                         }

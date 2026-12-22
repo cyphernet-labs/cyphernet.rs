@@ -20,8 +20,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use crate::error::EncryptionError;
-use crate::CipherState;
+use crate::error::{EncryptionError, NoiseError};
+use crate::{CipherState, HandshakePattern, InitiatorPattern, Keyset, NoiseState, OneWayPattern};
 
 #[test]
 fn cipher_state_rejects_reserved_max_nonce() {
@@ -43,4 +43,86 @@ fn cipher_state_rejects_reserved_max_nonce() {
     assert_eq!(sender.nonce(), u64::MAX);
     assert!(matches!(receiver.decrypt_with_ad(b"ad", &ct), Err(EncryptionError::ChaCha(_))));
     assert_eq!(receiver.nonce(), u64::MAX);
+}
+
+fn keyset<E: cypher::Ecdh>(s: Option<E>, rs: Option<E::Pk>) -> Keyset<E> {
+    Keyset {
+        e: E::generate_keypair().0,
+        s,
+        re: None,
+        rs,
+    }
+}
+
+#[test]
+fn truncated_handshake_messages_return_error() {
+    use cypher::x25519::PrivateKey;
+    use cypher::EcSk;
+
+    // Unkeyed `e` + unkeyed `s` in IN act 1 (expected 64 bytes).
+    let in_pat = HandshakePattern {
+        initiator: InitiatorPattern::Immediately,
+        responder: OneWayPattern::No,
+    };
+    let (alice_s, _) = PrivateKey::generate_keypair();
+    let mut alice = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+        in_pat,
+        true,
+        &[],
+        keyset(Some(alice_s), None),
+    );
+    let act1 = alice.advance(&[]).unwrap();
+    assert_eq!(act1.len(), 64);
+
+    for truncated_len in [0, 1, 31, 32, 33, 63] {
+        let mut bob = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+            in_pat,
+            false,
+            &[],
+            keyset(None, None),
+        );
+        assert!(matches!(
+            bob.advance(&act1[..truncated_len]),
+            Err(NoiseError::Encryption(EncryptionError::InvalidPk(_)))
+        ));
+    }
+
+    // Keyed `s` + keyed payload tag in XX act 2 (expected 96 bytes).
+    let xx_pat = HandshakePattern {
+        initiator: InitiatorPattern::Xmitted,
+        responder: OneWayPattern::Xmitted,
+    };
+    let (alice_s, _) = PrivateKey::generate_keypair();
+    let (bob_s, _) = PrivateKey::generate_keypair();
+    let mut alice = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+        xx_pat,
+        true,
+        &[],
+        keyset(Some(alice_s.clone()), None),
+    );
+    let mut bob = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+        xx_pat,
+        false,
+        &[],
+        keyset(Some(bob_s), None),
+    );
+    let xx_act1 = alice.advance(&[]).unwrap();
+    let xx_act2 = bob.advance(&xx_act1).unwrap();
+    assert_eq!(xx_act2.len(), 96);
+
+    for truncated_len in [0, 31, 32, 48, 79, 80, 95] {
+        let mut fresh_alice = NoiseState::<PrivateKey, cypher::Sha256>::initialize::<32>(
+            xx_pat,
+            true,
+            &[],
+            keyset(Some(alice_s.clone()), None),
+        );
+        let _ = fresh_alice.advance(&[]).unwrap();
+        let err = fresh_alice.advance(&xx_act2[..truncated_len]).unwrap_err();
+        if truncated_len < 32 {
+            assert!(matches!(err, NoiseError::Encryption(EncryptionError::InvalidPk(_))));
+        } else {
+            assert!(matches!(err, NoiseError::Encryption(EncryptionError::ChaCha(_))));
+        }
+    }
 }
