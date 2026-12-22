@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "cyphernet"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "cypheraddr",
  "cyphergraphy",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "noise-framework"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "amplify",
  "blake2",
