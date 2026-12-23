@@ -102,3 +102,111 @@ pub trait MultiDisplay<F> {
     /// Formats `self` according to the provided format configuration `f`.
     fn display_fmt(&self, f: &F) -> Self::Display;
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[derive(Default)]
+    struct DefaultHexFormat;
+
+    struct SampleBytes(Vec<u8>);
+
+    impl MultiDisplay<DefaultHexFormat> for SampleBytes {
+        type Display = String;
+
+        fn display_fmt(&self, _: &DefaultHexFormat) -> Self::Display {
+            Encoding::Base16.encode(&self.0)
+        }
+    }
+
+    #[test]
+    fn base16_encoding_and_multi_display_default() {
+        assert_eq!(Encoding::Base16.encode(&[]), "");
+        assert_eq!(Encoding::Base16.encode(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+        assert_eq!(Encoding::Base16.encode(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+
+        let enc = Encoding::Base16;
+        assert_eq!(enc.clone(), Encoding::Base16);
+        assert_eq!(format!("{enc:?}"), "Base16");
+
+        let sample = SampleBytes(vec![0xca, 0xfe]);
+        assert_eq!(sample.display(), "cafe");
+        assert_eq!(sample.display_fmt(&DefaultHexFormat), "cafe");
+    }
+
+    #[cfg(feature = "multibase")]
+    #[test]
+    fn rfc4648_section_10_vectors() {
+        // The crate's unprefixed encodings use lowercase hex and Base32 without padding.
+        for (input, hex, b32, b64) in [
+            ("", "", "", ""),
+            ("f", "66", "MY======", "Zg=="),
+            ("fo", "666F", "MZXQ====", "Zm8="),
+            ("foo", "666F6F", "MZXW6===", "Zm9v"),
+            ("foob", "666F6F62", "MZXW6YQ=", "Zm9vYg=="),
+            ("fooba", "666F6F6261", "MZXW6YTB", "Zm9vYmE="),
+            ("foobar", "666F6F626172", "MZXW6YTBOI======", "Zm9vYmFy"),
+        ] {
+            let bytes = input.as_bytes();
+            assert_eq!(Encoding::Base16.encode(bytes), hex.to_ascii_lowercase());
+            assert_eq!(
+                Encoding::Base32.encode(bytes),
+                b32.trim_end_matches('=').to_ascii_lowercase()
+            );
+            assert_eq!(Encoding::Base64.encode(bytes), b64.trim_end_matches('='));
+        }
+    }
+
+    #[cfg(feature = "multibase")]
+    #[test]
+    fn multibase_reference_vectors() {
+        use multibase::Base;
+
+        // Multiformats multibase tests, basic and leading-zero examples.
+        for (base, expected) in [
+            (Base::Base16Lower, "f796573206d616e692021"),
+            (Base::Base32Lower, "bpfsxgidnmfxgsibb"),
+            (Base::Base58Btc, "z7paNL19xttacUY"),
+            (Base::Base64, "meWVzIG1hbmkgIQ"),
+        ] {
+            assert_eq!(Encoding::Multibase(base).encode(b"yes mani !"), expected);
+        }
+        assert_eq!(Encoding::Base58.encode(b"\x00yes mani !"), "17paNL19xttacUY");
+        assert_eq!(Encoding::Base58.encode(b"\x00\x00yes mani !"), "117paNL19xttacUY");
+    }
+
+    #[cfg(feature = "multibase")]
+    #[test]
+    fn multibase_encodings_strip_or_preserve_prefix() {
+        use multibase::Base;
+
+        let data = b"hello cyphernet";
+
+        assert_eq!(Encoding::Base32.encode(&[]), "");
+        assert_eq!(Encoding::Base58.encode(&[]), "");
+        assert_eq!(Encoding::Base64.encode(&[]), "");
+
+        assert_eq!(Encoding::Base32.encode(b"foo"), "mzxw6");
+        assert_eq!(Encoding::Base58.encode(b"hello"), "Cn8eVZg");
+        assert_eq!(Encoding::Base64.encode(b"light work."), "bGlnaHQgd29yay4");
+
+        let b32 = Encoding::Base32.encode(data);
+        let mb32 = Encoding::Multibase(Base::Base32Lower).encode(data);
+        assert_eq!(mb32, format!("b{b32}"));
+        assert_eq!(multibase::decode(&mb32).unwrap(), (Base::Base32Lower, data.to_vec()));
+
+        let b58 = Encoding::Base58.encode(data);
+        let mb58 = Encoding::Multibase(Base::Base58Btc).encode(data);
+        assert_eq!(mb58, format!("z{b58}"));
+        assert_eq!(multibase::decode(&mb58).unwrap(), (Base::Base58Btc, data.to_vec()));
+
+        let b64 = Encoding::Base64.encode(data);
+        let mb64 = Encoding::Multibase(Base::Base64).encode(data);
+        assert_eq!(mb64, format!("m{b64}"));
+        assert_eq!(multibase::decode(&mb64).unwrap(), (Base::Base64, data.to_vec()));
+
+        let mb16 = Encoding::Multibase(Base::Base16Lower).encode(data);
+        assert_eq!(mb16, format!("f{}", Encoding::Base16.encode(data)));
+    }
+}

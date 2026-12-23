@@ -193,6 +193,10 @@ impl Socks5 {
                     *self = Socks5::Failed(Error::VersionNotSupported(input[0]));
                     return Err(Error::VersionNotSupported(input[0]));
                 }
+                if input[2] != 0x00 {
+                    *self = Socks5::Failed(Error::Encoding(EncodingError::InvalidReserveByte));
+                    return Err(Error::Encoding(EncodingError::InvalidReserveByte));
+                }
                 if input[1] != 0x00 {
                     let err = ServerError::from(input[1]);
                     *self = Socks5::Rejected(err, input[3], input[4]);
@@ -225,10 +229,223 @@ impl Socks5 {
             Socks5::Reading(ty, _) | Socks5::Rejected(_, ty, _) if *ty == IPV4 => 5,
             Socks5::Reading(ty, _) | Socks5::Rejected(_, ty, _) if *ty == IPV6 => 17,
             Socks5::Reading(ty, len) | Socks5::Rejected(_, ty, len) if *ty == DOMAIN => {
-                *len as usize + 1
+                *len as usize + 2
             }
             Socks5::Reading(_, _) | Socks5::Rejected(_, _, _) => 1,
             Socks5::Active(_) | Socks5::Failed(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    fn target_v4() -> NetAddr<HostName> {
+        NetAddr::new(HostName::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))), 80)
+    }
+
+    fn target_v6() -> NetAddr<HostName> {
+        NetAddr::new(HostName::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), 8080)
+    }
+
+    #[test]
+    fn rfc1928_no_acceptable_methods_closes_the_session() {
+        // Section 3 requires the client to close when the server selects method 0xff.
+        let mut client = Socks5::with(target_v4(), true);
+        assert_eq!(client.advance(&[]).unwrap(), [0x05, 0x01, 0x00]);
+        assert!(matches!(client.advance(&[0x05, 0xff]), Err(Error::AuthRequired)));
+        assert_eq!(client.next_read_len(), 0);
+        assert!(matches!(client.advance(&[]), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn rfc1928_connect_reply_requires_zero_reserved_byte() {
+        // Section 6 requires RSV = 0 on both success and error replies.
+        for reply in [0x00, 0x05] {
+            let mut client = Socks5::Awaiting;
+            assert!(matches!(
+                client.advance(&[0x05, reply, 0x01, 0x01, 127]),
+                Err(Error::Encoding(EncodingError::InvalidReserveByte))
+            ));
+            assert_eq!(client.next_read_len(), 0);
+            assert!(matches!(client.advance(&[]), Err(Error::Closed)));
+        }
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn rfc1928_domain_length_counts_octets_and_excludes_the_port() {
+        // Sections 4–6 specify a single length octet, no NUL terminator and a big-endian port.
+        let name = "a".repeat(255);
+        let target = NetAddr::new(HostName::Dns(name.clone()), 443);
+        let mut client = Socks5::with(target.clone(), true);
+        client.advance(&[]).unwrap();
+        let request = client.advance(&[5, 0]).unwrap();
+        assert_eq!(&request[..5], &[5, 1, 0, 3, 255]);
+        assert_eq!(&request[5..260], name.as_bytes());
+        assert_eq!(&request[260..], &[0x01, 0xbb]);
+        client.advance(&[5, 0, 0, 3, 255]).unwrap();
+        assert_eq!(client.next_read_len(), 257);
+        client.advance(&request[5..]).unwrap();
+        assert!(matches!(client, Socks5::Active(addr) if addr == target));
+    }
+
+    #[test]
+    fn direct_bypass_when_proxy_not_required_or_forced() {
+        let target = target_v4();
+        let mut socks = Socks5::with(target.clone(), false);
+        assert_eq!(socks.next_read_len(), 0);
+        let out = socks.advance(&[]).unwrap();
+        assert!(out.is_empty());
+        assert!(matches!(&socks, Socks5::Active(addr) if addr == &target));
+        assert_eq!(socks.next_read_len(), 0);
+        assert!(matches!(socks.advance(&[]), Err(Error::Completed)));
+    }
+
+    #[test]
+    fn socks5_connect_handshake_with_ipv4_and_ipv6_bound_replies() {
+        // IPv4 target, IPv4 bound address in server reply.
+        let mut socks = Socks5::with(target_v4(), true);
+        assert_eq!(socks.next_read_len(), 0);
+        assert_eq!(socks.advance(&[]).unwrap(), vec![0x05, 0x01, 0x00]);
+        assert_eq!(socks.next_read_len(), 2);
+
+        let req = socks.advance(&[0x05, 0x00]).unwrap();
+        assert_eq!(req, vec![0x05, 0x01, 0x00, IPV4, 93, 184, 216, 34, 0x00, 0x50]);
+        assert_eq!(socks.next_read_len(), 5);
+
+        assert!(socks.advance(&[0x05, 0x00, 0x00, IPV4, 127]).unwrap().is_empty());
+        assert_eq!(socks.next_read_len(), 5);
+        assert!(socks.advance(&[0, 0, 1, 0x04, 0x38]).unwrap().is_empty());
+        let expected_bound4 =
+            NetAddr::new(HostName::Ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))), 1080);
+        assert!(matches!(&socks, Socks5::Active(addr) if addr == &expected_bound4));
+        assert_eq!(socks.next_read_len(), 0);
+        assert!(matches!(socks.advance(&[]), Err(Error::Completed)));
+
+        // IPv6 target, IPv6 bound address in server reply.
+        let mut socks6 = Socks5::with(target_v6(), true);
+        assert_eq!(socks6.advance(&[]).unwrap(), vec![0x05, 0x01, 0x00]);
+        let req6 = socks6.advance(&[0x05, 0x00]).unwrap();
+        assert_eq!(req6, [5, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f, 0x90,]);
+
+        assert!(socks6.advance(&[0x05, 0x00, 0x00, IPV6, 0]).unwrap().is_empty());
+        assert_eq!(socks6.next_read_len(), 17);
+        let mut rest_v6 = [0u8; 17];
+        rest_v6[14] = 1; // ::1
+        rest_v6[15] = 0x23;
+        rest_v6[16] = 0x5A; // port 9050
+        assert!(socks6.advance(&rest_v6).unwrap().is_empty());
+        let expected_bound6 = NetAddr::new(HostName::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), 9050);
+        assert!(matches!(&socks6, Socks5::Active(addr) if addr == &expected_bound6));
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn socks5_connect_with_domain_bound_reply() {
+        let target = NetAddr::new(HostName::Dns(s!("example.com")), 443);
+        let mut socks = Socks5::with(target, true);
+        let _ = socks.advance(&[]).unwrap();
+        let req = socks.advance(&[0x05, 0x00]).unwrap();
+        assert_eq!(&req[..5], &[0x05, 0x01, 0x00, DOMAIN, 11]);
+
+        let domain = b"proxy.local";
+        assert!(socks.advance(&[0x05, 0x00, 0x00, DOMAIN, domain.len() as u8]).unwrap().is_empty());
+        assert_eq!(socks.next_read_len(), domain.len() + 2);
+        let mut rest = domain.to_vec();
+        rest.extend_from_slice(&1080u16.to_be_bytes());
+        assert_eq!(rest.len(), socks.next_read_len());
+        assert!(socks.advance(&rest).unwrap().is_empty());
+        let expected_bound = NetAddr::new(HostName::Dns(s!("proxy.local")), 1080);
+        assert!(matches!(&socks, Socks5::Active(addr) if addr == &expected_bound));
+    }
+
+    #[test]
+    fn socks5_version_auth_server_rejection_and_unknown_atyp_errors() {
+        // 1. Unsupported version in greeting reply.
+        let mut s = Socks5::with(target_v4(), true);
+        let _ = s.advance(&[]).unwrap();
+        assert!(matches!(s.advance(&[0x04, 0x00]), Err(Error::VersionNotSupported(4))));
+        assert!(matches!(s, Socks5::Failed(Error::VersionNotSupported(4))));
+        assert_eq!(s.next_read_len(), 0);
+        assert!(matches!(s.advance(&[]), Err(Error::Closed)));
+
+        // 2. Authentication required by server.
+        let mut s = Socks5::with(target_v4(), true);
+        let _ = s.advance(&[]).unwrap();
+        assert!(matches!(s.advance(&[0x05, 0x02]), Err(Error::AuthRequired)));
+        assert_eq!(s.next_read_len(), 0);
+        assert!(matches!(s.advance(&[]), Err(Error::Closed)));
+
+        // 3. Unsupported version in CONNECT reply.
+        let mut s = Socks5::with(target_v4(), true);
+        let _ = s.advance(&[]).unwrap();
+        let _ = s.advance(&[0x05, 0x00]).unwrap();
+        assert!(matches!(
+            s.advance(&[0x04, 0x00, 0x00, IPV4, 127]),
+            Err(Error::VersionNotSupported(4))
+        ));
+        assert_eq!(s.next_read_len(), 0);
+        assert!(matches!(s.advance(&[]), Err(Error::Closed)));
+
+        // 4. Server rejection across all ATYP branches (IPV4, IPV6, DOMAIN, unknown).
+        for (rep, expected_err, atyp, b0, expected_next_len) in [
+            (0x05u8, ServerError::ConnectionRefused, IPV4, 127u8, 5usize),
+            (0xF0u8, ServerError::HsDescNotFound, IPV6, 0u8, 17usize),
+            (0xF6u8, ServerError::HsBadAddress, DOMAIN, 10u8, 12usize),
+            (0x01u8, ServerError::GeneralFailure, 0x99u8, 0u8, 1usize),
+        ] {
+            let mut s = Socks5::with(target_v4(), true);
+            let _ = s.advance(&[]).unwrap();
+            let _ = s.advance(&[0x05, 0x00]).unwrap();
+            assert!(s.advance(&[0x05, rep, 0x00, atyp, b0]).unwrap().is_empty());
+            assert!(
+                matches!(s, Socks5::Rejected(err, a, b) if err == expected_err && a == atyp && b == b0)
+            );
+            assert_eq!(s.next_read_len(), expected_next_len);
+            assert!(matches!(s.advance(&[]), Err(Error::Closed)));
+        }
+
+        // 5. Unknown ATYP on accepted reply transitions to Reading(_, _) with next_read_len == 1,
+        // and fails decoding with EncodingError::UnknownHostCode.
+        let mut s = Socks5::with(target_v4(), true);
+        let _ = s.advance(&[]).unwrap();
+        let _ = s.advance(&[0x05, 0x00]).unwrap();
+        assert!(s.advance(&[0x05, 0x00, 0x00, 0x77, 0x00]).unwrap().is_empty());
+        assert_eq!(s.next_read_len(), 1);
+        assert!(matches!(
+            s.advance(&[0x00]),
+            Err(Error::Encoding(EncodingError::UnknownHostCode(0x77)))
+        ));
+
+        // 6. Error Display and From conversions.
+        assert_eq!(
+            Error::from(ServerError::HostUnreachable).to_string(),
+            ServerError::HostUnreachable.to_string()
+        );
+        assert_eq!(
+            Error::from(EncodingError::AddrNotSupported).to_string(),
+            EncodingError::AddrNotSupported.to_string()
+        );
+        assert!(!Error::InvalidReply.to_string().is_empty());
+        assert!(!Error::VersionNotSupported(4).to_string().is_empty());
+        assert!(!Error::AuthRequired.to_string().is_empty());
+        assert!(!Error::Completed.to_string().is_empty());
+        assert!(!Error::Closed.to_string().is_empty());
+        assert!(!format!("{s:?}").is_empty());
+    }
+
+    #[cfg(feature = "tor")]
+    #[test]
+    fn onion_target_uses_proxy_without_force_flag() {
+        let onion: NetAddr<HostName> =
+            "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:9735".parse().unwrap();
+        let mut socks = Socks5::with(onion, false);
+        assert_eq!(socks.advance(&[]).unwrap(), vec![0x05, 0x01, 0x00]);
+        let req = socks.advance(&[0x05, 0x00]).unwrap();
+        assert_eq!(&req[..4], &[0x05, 0x01, 0x00, DOMAIN]);
     }
 }

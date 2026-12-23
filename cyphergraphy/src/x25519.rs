@@ -97,12 +97,6 @@ impl SharedSecret {
 /// Curve25519 Montgomery public key used for X25519 Diffie-Hellman key exchange.
 #[derive(Wrapper, Copy, Clone, PartialEq, Eq, Hash, Debug, From)]
 #[wrapper(Deref)]
-// TODO: Do serde
-/* #[cfg_attr(
-    feature = "serde",
-    derive(Serialize, Deserialize),
-    serde(into = "String", try_from = "String")
-)] */
 pub struct PublicKey(#[from] ec25519::x25519::PublicKey);
 
 impl PartialOrd for PublicKey {
@@ -177,5 +171,133 @@ impl Ecdh for PrivateKey {
 
     fn ecdh(&self, pk: &PublicKey) -> Result<SharedSecret, EcdhError> {
         self.0.ecdh(&pk.0).map(SharedSecret::from)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use amplify::hex::{FromHex, ToHex};
+
+    use super::*;
+
+    #[test]
+    fn rfc7748_section_5_2_x25519() {
+        for (scalar, u, output) in [
+            (
+                "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+                "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+                "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+            ),
+            (
+                "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+                "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+                "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+            ),
+        ] {
+            let scalar = Vec::<u8>::from_hex(scalar).unwrap();
+            let sk = PrivateKey::from(ec25519::x25519::SecretKey::from_slice(&scalar).unwrap());
+            let pk = PublicKey::from_pk_compressed_slice(&Vec::<u8>::from_hex(u).unwrap()).unwrap();
+            assert_eq!(sk.ecdh(&pk).unwrap().to_hex(), output);
+        }
+    }
+
+    // RFC 7748 section 5.2 updates (k, u) to (X25519(k, u), k) at each step.
+    fn iterated_x25519(iterations: usize) -> [u8; 32] {
+        let mut k = [0; 32];
+        k[0] = 9;
+        let mut u = k;
+        for _ in 0..iterations {
+            let sk = PrivateKey::from(ec25519::x25519::SecretKey::new(k));
+            let pk = PublicKey::from_pk_compressed(u.into()).unwrap();
+            u = k;
+            k = *sk.ecdh(&pk).unwrap();
+        }
+        k
+    }
+
+    #[test]
+    fn rfc7748_iterated_x25519() {
+        assert_eq!(
+            iterated_x25519(1).to_hex(),
+            "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"
+        );
+        assert_eq!(
+            iterated_x25519(1_000).to_hex(),
+            "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run the million-iteration vector with --release")]
+    fn rfc7748_million_iterations() {
+        assert_eq!(
+            iterated_x25519(1_000_000).to_hex(),
+            "7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424"
+        );
+    }
+
+    #[test]
+    fn x25519_keys_rfc7748_ecdh_and_ordering() {
+        assert_eq!(PublicKey::COMPRESSED_LEN, 32);
+        assert_eq!(PublicKey::CURVE_NAME, "Curve25519");
+        assert_eq!(ec25519::x25519::PublicKey::COMPRESSED_LEN, 32);
+        assert_eq!(ec25519::x25519::PublicKey::CURVE_NAME, "Curve25519");
+
+        let bp = PublicKey::base_point();
+        let mut expected_bp = [0u8; 32];
+        expected_bp[0] = 9;
+        assert_eq!(bp, PublicKey::from(<ec25519::x25519::PublicKey as EcPk>::base_point()));
+        assert_eq!(bp.to_pk_compressed().as_slice(), &expected_bp);
+        assert_eq!(PublicKey::from_pk_compressed(bp.to_pk_compressed()).unwrap(), bp);
+        assert_eq!(PublicKey::from_pk_compressed_slice(&expected_bp).unwrap(), bp);
+        assert_eq!(PublicKey::from_pk_compressed_slice(&[0u8; 31]), Err(EcPkInvalid {}));
+        assert_eq!(PublicKey::from_pk_compressed_slice(&[0u8; 33]), Err(EcPkInvalid {}));
+        assert_eq!(
+            ec25519::x25519::PublicKey::from_pk_compressed_slice(&[0u8; 31]),
+            Err(EcPkInvalid {})
+        );
+
+        // RFC 7748 §6.1 test vector.
+        let alice_raw =
+            Vec::<u8>::from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .unwrap();
+        let bob_raw =
+            Vec::<u8>::from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .unwrap();
+        let alice_sk =
+            PrivateKey::from(ec25519::x25519::SecretKey::from_slice(&alice_raw).unwrap());
+        let bob_sk = PrivateKey::from(ec25519::x25519::SecretKey::from_slice(&bob_raw).unwrap());
+
+        let alice_pk = alice_sk.to_pk().unwrap();
+        let bob_pk = bob_sk.to_pk().unwrap();
+        assert_eq!(
+            alice_pk.display_fmt(&Encoding::Base16),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        assert_eq!(
+            (*bob_pk).display_fmt(&Encoding::Base16),
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        );
+
+        let shared_ab = alice_sk.ecdh(&bob_pk).unwrap();
+        let shared_ba = bob_sk.ecdh(&alice_pk).unwrap();
+        assert_eq!(shared_ab, shared_ba);
+        assert!(!shared_ab.is_empty());
+        assert_eq!(
+            <SharedSecret as AsRef<[u8]>>::as_ref(&shared_ab).to_hex(),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+        assert_eq!(<SharedSecret as AsRef<[u8]>>::as_ref(&SharedSecret::empty()), &[0u8; 32]);
+
+        // Weak low-order public key is rejected.
+        let weak_pk = PublicKey::from_pk_compressed_slice(&[0u8; 32]).unwrap();
+        assert_eq!(alice_sk.ecdh(&weak_pk), Err(EcdhError::WeakPk));
+
+        // Keypair generation and ordering traits.
+        let (k1_sk, k1_pk) = PrivateKey::generate_keypair();
+        let (k2_sk, k2_pk) = PrivateKey::generate_keypair();
+        assert_eq!(k1_sk.to_pk().unwrap(), k1_pk);
+        assert_eq!(k1_pk.partial_cmp(&k2_pk), Some(k1_pk.cmp(&k2_pk)));
+        assert_eq!(k1_sk.partial_cmp(&k2_sk), Some(k1_sk.cmp(&k2_sk)));
     }
 }

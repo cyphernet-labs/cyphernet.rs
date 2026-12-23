@@ -39,3 +39,23 @@ impl FromStr for NymAddr {
 impl Display for NymAddr {
     fn fmt(&self, _f: &mut Formatter<'_>) -> fmt::Result { todo!() }
 }
+
+#[cfg(test)]
+mod test {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::NymAddr;
+    use crate::{Host, HostName, ProxiedHost};
+
+    #[test]
+    fn nym_requires_a_proxy_and_preserves_the_destination() {
+        let addr = NymAddr([0x42; 32]);
+        let host = HostName::from(addr);
+        assert!(host.requires_proxy());
+        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, 1080));
+        let proxied = ProxiedHost::with_proxy(host, proxy);
+        assert_eq!(proxied, ProxiedHost::Nym(addr, proxy));
+        assert!(proxied.requires_proxy());
+        assert_eq!(proxied.proxy(), Some(&proxy));
+    }
+}

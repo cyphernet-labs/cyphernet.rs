@@ -91,14 +91,12 @@ pub(crate) fn rekey(k: SharedSecret) -> SharedSecret {
 #[cfg(test)]
 mod test {
     use amplify::hex::FromHex;
-    use chacha20poly1305::aead::{Aead, Payload};
-    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 
     use super::*;
 
     #[test]
     fn chacha_nonce_follows_noise_spec_le64_layout() {
-        // Noise §12.2: 96-bit nonce is 32 bits of zeros followed by little-endian 64-bit `n`.
+        // Noise §12.3 specifies 32 zero bits followed by the little-endian 64-bit counter.
         assert_eq!(_nonce(0).as_slice(), &[0u8; 12]);
         assert_eq!(_nonce(1).as_slice(), &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(_nonce(0x0102_0304_0506_0708).as_slice(), &[
@@ -110,28 +108,40 @@ mod test {
     }
 
     #[test]
-    fn chachapoly_encrypt_decrypt_and_rfc8439_consistency() {
+    fn chachapoly_rfc8439_appendix_a5() {
+        // This vector's 96-bit nonce starts with the four zero bytes required by Noise.
+        let key =
+            Vec::<u8>::from_hex("1c9240a5eb55d38af333888604f6b5f0473917c1402b80099dca5cbc207075c0")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let nonce = 0x0807_0605_0403_0201;
+        let aad = Vec::<u8>::from_hex("f33388860000000000004e91").unwrap();
+        // The two slashes preceding the UTF-8 quotes are part of the RFC plaintext.
+        let plaintext = "Internet-Drafts are draft documents valid for a maximum of six months \
+                         and may be updated, replaced, or obsoleted by other documents at any \
+                         time. It is inappropriate to use Internet-Drafts as reference material \
+                         or to cite them other than as /“work in progress./”";
+        let ciphertext_and_tag = Vec::<u8>::from_hex(concat!(
+            "64a0861575861af460f062c79be643bd5e805cfd345cf389f108670ac76c8cb2",
+            "4c6cfc18755d43eea09ee94e382d26b0bdb7b73c321b0100d4f03b7f355894cf",
+            "332f830e710b97ce98c8a84abd0b948114ad176e008d33bd60f982b1ff37c855",
+            "9797a06ef4f0ef61c186324e2b3506383606907b6a7c02b0f9f6157b53c867e4",
+            "b9166c767b804d46a59b5216cde7a4e99040c5a40433225ee282a1b0a06c523e",
+            "af4534d7f83fa1155b0047718cbc546a0d072b04b3564eea1b422273f548271a",
+            "0bb2316053fa76991955ebd63159434ecebb4e466dae5a1073a6727627097a10",
+            "49e617d91d361094fa68f0ff77987130305beaba2eda04df997b714d6c6f2c29",
+            "a6ad5cb4022b02709b",
+            "eead9d67890cbb22392336fea1851f38",
+        ))
+        .unwrap();
+        assert_eq!(encrypt(key, nonce, &aad, plaintext.as_bytes()).unwrap(), ciphertext_and_tag);
+        assert_eq!(decrypt(key, nonce, &aad, &ciphertext_and_tag).unwrap(), plaintext.as_bytes());
+    }
+
+    #[test]
+    fn chachapoly_empty_message() {
         let key: SharedSecret = core::array::from_fn(|i| i as u8);
-        let nonce = 0x0706_0504_0302_0100u64;
-        let aad = b"Noise_XX_25519_ChaChaPoly_SHA256";
-        let plaintext = b"Ladies and Gentlemen of the class of '99";
-
-        let ct = encrypt(key, nonce, aad, plaintext).unwrap();
-        assert_eq!(ct.len(), plaintext.len() + 16);
-
-        let mut expected_nonce = [0u8; 12];
-        expected_nonce[4..].copy_from_slice(&nonce.to_le_bytes());
-        let expected_ct = ChaCha20Poly1305::new((&key).into())
-            .encrypt(Nonce::from_slice(&expected_nonce), Payload {
-                msg: plaintext,
-                aad,
-            })
-            .unwrap();
-        assert_eq!(ct, expected_ct);
-
-        let decrypted = decrypt(key, nonce, aad, &ct).unwrap();
-        assert_eq!(decrypted, plaintext);
-
         // Known deterministic vector for k = [0..32], n = 0, ad = b"", pt = b""
         let empty_ct = encrypt(key, 0, &[], &[]).unwrap();
         assert_eq!(empty_ct, Vec::<u8>::from_hex("10324f800a160bd9a1794255be7ec29d").unwrap());

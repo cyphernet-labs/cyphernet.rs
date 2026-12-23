@@ -163,40 +163,31 @@ pub enum I2pAddrParseError {
 
 impl I2pAddr {
     fn try_from_b32(stripped: &str, alt: bool) -> Result<Self, I2pAddrParseError> {
-        if stripped.len() == B32_LEN_CHARS {
-            let Some(digest) = base32::decode(ALPHABET, stripped) else {
-                return Err(I2pAddrParseError::InvalidBase32(stripped.to_owned()));
-            };
-            if digest.len() != B32_LEN_BYTES {
-                return Err(I2pAddrParseError::InvalidLen(stripped.to_owned()));
-            }
-            match digest.try_into() {
-                Ok(digest) => Ok(Self::Base32 { digest, alt }),
-                Err(_) => unreachable!("digest length is checked"),
-            }
-        } else if stripped.len() >= EXT_B32_MIN_LEN_CHARS {
-            let Some(decoded) = base32::decode(ALPHABET, stripped) else {
-                return Err(I2pAddrParseError::InvalidBase32(stripped.to_owned()));
-            };
-            if decoded.len() < EXT_B32_MIN_LEN_BYTES {
-                return Err(I2pAddrParseError::InvalidLen(stripped.to_owned()));
-            }
+        let min_bytes = match stripped.len() {
+            B32_LEN_CHARS => B32_LEN_BYTES,
+            EXT_B32_MIN_LEN_CHARS.. => EXT_B32_MIN_LEN_BYTES,
+            _ => return Err(I2pAddrParseError::InvalidLen(stripped.to_owned())),
+        };
+        let decoded = base32::decode(ALPHABET, stripped)
+            .ok_or_else(|| I2pAddrParseError::InvalidBase32(stripped.to_owned()))?;
+        if decoded.len() < min_bytes {
+            Err(I2pAddrParseError::InvalidLen(stripped.to_owned()))
+        } else if !base32::encode(ALPHABET, &decoded).eq_ignore_ascii_case(stripped) {
+            // The decoder accepts embedded padding and discards unused bits (RFC 4648 §3.5).
+            Err(I2pAddrParseError::InvalidBase32(stripped.to_owned()))
+        } else if let Ok(digest) = decoded.as_slice().try_into() {
+            Ok(Self::Base32 { digest, alt })
+        } else {
             let (checksum, payload) = decoded.split_at(EXT_B32_CHECKSUM_BYTES);
-            let checksum: [u8; EXT_B32_CHECKSUM_BYTES] = checksum
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("checksum length is guaranteed by split_at"));
-
+            let checksum = checksum.try_into().expect("split_at yields a fixed-size header");
             if !verify_ext_b32_checksum(checksum, payload) {
                 return Err(I2pAddrParseError::InvalidChecksum(stripped.to_owned()));
             }
-
             Ok(Self::ExtendedBase32 {
                 checksum,
                 payload: payload.to_vec(),
                 alt,
             })
-        } else {
-            Err(I2pAddrParseError::InvalidLen(stripped.to_owned()))
         }
     }
 
@@ -275,7 +266,38 @@ impl TryFrom<String> for I2pAddr {
 
 #[cfg(test)]
 mod test {
+    use amplify::hex::FromHex;
+
     use super::*;
+
+    #[test]
+    fn i2p_naming_spec_base32_examples() {
+        // https://i2p.net/en/docs/overview/naming/#base32-names
+        let name = "ukeu3k5oycgaauneqgtnvselmt4yemvoilkln7jpvamvfx7dnkdq.b32.i2p";
+        let digest =
+            Vec::<u8>::from_hex("a2894dabaec08c0051a481a6dac88b64f98232ae42d4b6fd2fa81952dfe36a87")
+                .unwrap();
+        let addr = I2pAddr::Base32 {
+            digest: digest.try_into().unwrap(),
+            alt: false,
+        };
+        assert_eq!(name.parse::<I2pAddr>().unwrap(), addr);
+        assert_eq!(addr.to_string(), name);
+
+        // Independent fixture for "Extended Base32 Names" with flags 6 and sigtypes 7 and 11.
+        // The RFC 8032 test 1 public key has CRC-32 0x3fa206b2 (Python zlib.crc32).
+        let name = "wqa2tv22taayfmikw7kux7wtzfsaooqo4fzphwvgems26aq2nd3qoui2.b32.i2p";
+        let payload =
+            Vec::<u8>::from_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap();
+        let addr = I2pAddr::ExtendedBase32 {
+            checksum: [0xb4, 0x01, 0xa9],
+            payload,
+            alt: false,
+        };
+        assert_eq!(name.parse::<I2pAddr>().unwrap(), addr);
+        assert_eq!(addr.to_string(), name);
+    }
 
     #[test]
     fn roundtrip() {
@@ -309,7 +331,61 @@ mod test {
         }
     }
 
-    fn encode_ext_b32(flags: u8, pubkey_sigtype: u8, blinded_sigtype: u8, payload: &[u8]) -> String {
+    #[test]
+    fn base32_names_preserve_the_suffix_and_normalize_case() {
+        for alt in [false, true] {
+            let suffix = if alt { ".b32.i2p.alt" } else { ".b32.i2p" };
+            let name = format!("{}{suffix}", "A".repeat(52));
+            assert!(ends_with_suffix(&name));
+            let addr = I2pAddr::try_from(name.clone()).unwrap();
+            assert_eq!(addr, I2pAddr::Base32 {
+                digest: [0; 32],
+                alt
+            });
+            assert_eq!(String::from(addr), name.to_lowercase());
+        }
+        assert!(!ends_with_suffix("example.i2p.example"));
+        assert_eq!(
+            I2pAddr::try_from("example".to_owned()),
+            Err(I2pAddrParseError::NoSuffix("example".to_owned()))
+        );
+    }
+
+    #[test]
+    fn base32_rejects_invalid_characters_and_short_decoded_data() {
+        for len in [52, 56] {
+            let invalid = "0".repeat(len);
+            assert_eq!(
+                format!("{invalid}.b32.i2p").parse::<I2pAddr>(),
+                Err(I2pAddrParseError::InvalidBase32(invalid))
+            );
+            // Padding occupies a character but leaves the decoded address one byte short.
+            let padded = "a".repeat(len - 1) + "=";
+            assert_eq!(
+                format!("{padded}.b32.i2p.alt").parse::<I2pAddr>(),
+                Err(I2pAddrParseError::InvalidLen(padded))
+            );
+        }
+    }
+
+    #[test]
+    fn standard_base32_rejects_embedded_padding_and_nonzero_unused_bits() {
+        // The last symbol of a 256-bit digest carries one data bit (RFC 4648 §§3.5, 6).
+        let prefix = "a".repeat(51);
+        for invalid in [format!("={prefix}"), format!("{prefix}b"), format!("{prefix}r")] {
+            assert_eq!(
+                format!("{invalid}.b32.i2p").parse::<I2pAddr>(),
+                Err(I2pAddrParseError::InvalidBase32(invalid))
+            );
+        }
+    }
+
+    fn encode_ext_b32(
+        flags: u8,
+        pubkey_sigtype: u8,
+        blinded_sigtype: u8,
+        payload: &[u8],
+    ) -> String {
         let crc = crc32(payload).to_le_bytes();
         let mut raw = Vec::with_capacity(EXT_B32_CHECKSUM_BYTES + payload.len());
         raw.extend_from_slice(&[flags ^ crc[0], pubkey_sigtype ^ crc[1], blinded_sigtype ^ crc[2]]);
@@ -320,6 +396,32 @@ mod test {
     #[test]
     fn ext_b32_crc32() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn extended_base32_checks_the_key_length_for_each_signature_type() {
+        let key_lengths = [128, 64, 96, 132, 256, 384, 512, 32, 32, 64, 128, 32];
+        for (sigtype, len) in key_lengths.into_iter().enumerate() {
+            let encode = |size| encode_ext_b32(0, sigtype as u8, 11, &vec![0x42; size]);
+            let addr = encode(len);
+            assert_eq!(addr.parse::<I2pAddr>().unwrap().to_string(), addr);
+            assert!(matches!(
+                encode(len + 1).parse::<I2pAddr>(),
+                Err(I2pAddrParseError::InvalidChecksum(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn extended_base32_requires_zero_unused_bits() {
+        // A three-byte header and a 64-byte key leave four unused bits in the last symbol.
+        let name = encode_ext_b32(0, 1, 1, &[0; 64]);
+        let prefix = name.strip_suffix("a.b32.i2p").unwrap();
+        let noncanonical = format!("{prefix}b.b32.i2p");
+        assert!(matches!(
+            noncanonical.parse::<I2pAddr>(),
+            Err(I2pAddrParseError::InvalidBase32(_))
+        ));
     }
 
     #[test]
@@ -338,10 +440,7 @@ mod test {
 
         // Single character flip in known valid extended b32 address.
         let corrupted = "lhxgk47niirkle3zb35fyq2iyzgvpmzydjqbirzcjng3lookrmmxalzy.b32.i2p";
-        assert!(matches!(
-            I2pAddr::from_str(corrupted),
-            Err(I2pAddrParseError::InvalidChecksum(_))
-        ));
+        assert!(matches!(I2pAddr::from_str(corrupted), Err(I2pAddrParseError::InvalidChecksum(_))));
 
         // Reserved flag bits set.
         let bad_flags = encode_ext_b32(0x08, 7, 11, &key32);
@@ -352,10 +451,7 @@ mod test {
 
         // Two-byte sigtype flag set (unsupported).
         let two_byte = encode_ext_b32(0x01, 7, 11, &key32);
-        assert!(matches!(
-            I2pAddr::from_str(&two_byte),
-            Err(I2pAddrParseError::InvalidChecksum(_))
-        ));
+        assert!(matches!(I2pAddr::from_str(&two_byte), Err(I2pAddrParseError::InvalidChecksum(_))));
 
         // Unknown sigtypes.
         let bad_pubkey_sig = encode_ext_b32(0x00, 99, 11, &key32);
@@ -371,9 +467,6 @@ mod test {
 
         // Payload length mismatch for sigtype.
         let bad_len = encode_ext_b32(0x00, 1, 1, &key32);
-        assert!(matches!(
-            I2pAddr::from_str(&bad_len),
-            Err(I2pAddrParseError::InvalidChecksum(_))
-        ));
+        assert!(matches!(I2pAddr::from_str(&bad_len), Err(I2pAddrParseError::InvalidChecksum(_))));
     }
 }

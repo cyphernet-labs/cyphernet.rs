@@ -729,6 +729,32 @@ mod test {
         NoiseState::initialize::<32>(HandshakePattern::nn(), initiator, &[], Keyset::noise_nn())
     }
 
+    // Noise §5.3 consumes each message pattern once. NN has one write and one read per
+    // party. Check the internal guards separately from the public transition to Active.
+    #[test]
+    #[should_panic(expected = "no handshake message left to write")]
+    fn nn_initiator_cannot_write_a_second_handshake_message() {
+        let mut initiator = nn(true);
+        let first = initiator.advance(&[]).unwrap();
+        assert_eq!(first.len(), 32);
+        let NoiseState::Handshake(mut handshake) = initiator else {
+            panic!("expected to be waiting for the responder");
+        };
+        let _ = handshake.write_message(&[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "no handshake message left to read")]
+    fn nn_responder_cannot_read_the_first_message_twice() {
+        let (first, _) = nn(true).advance_with_payload(&[], b"ping").unwrap();
+        let NoiseState::Handshake(mut handshake) = nn(false) else {
+            panic!("expected to be waiting for the initiator");
+        };
+        assert_eq!(handshake.read_message(&first).unwrap(), b"ping");
+        assert_eq!(handshake.next_read_len(), 0);
+        let _ = handshake.read_message(&first);
+    }
+
     #[test]
     fn nn_splits_on_the_last_message() {
         let (mut initiator, mut responder) = (nn(true), nn(false));

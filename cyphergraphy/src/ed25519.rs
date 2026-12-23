@@ -346,3 +346,159 @@ mod pem_der {
         pub fn to_pem(&self) -> String { self.0.to_pem() }
     }
 }
+
+#[cfg(test)]
+mod test {
+    use amplify::hex::ToHex;
+
+    use super::*;
+    use crate::CertFormat;
+
+    #[test]
+    fn ed25519_keys_signing_verification_and_ordering() {
+        assert_eq!(PublicKey::COMPRESSED_LEN, 32);
+        assert_eq!(PublicKey::CURVE_NAME, "Edwards25519");
+        assert_eq!(ec25519::PublicKey::COMPRESSED_LEN, 32);
+        assert_eq!(ec25519::PublicKey::CURVE_NAME, "Edwards25519");
+        assert_eq!(Signature::COMPRESSED_LEN, 64);
+        assert_eq!(ec25519::Signature::COMPRESSED_LEN, 64);
+
+        let bp = PublicKey::base_point();
+        assert_eq!(
+            bp.to_pk_compressed().as_slice().to_hex(),
+            "5866666666666666666666666666666666666666666666666666666666666666"
+        );
+        assert_eq!(PublicKey::from_pk_compressed(bp.to_pk_compressed()).unwrap(), bp);
+        assert_eq!(PublicKey::from_pk_compressed_slice(bp.as_slice()).unwrap(), bp);
+        assert_eq!(PublicKey::from_pk_compressed_slice(&[0u8; 31]), Err(EcPkInvalid {}));
+        assert_eq!(PublicKey::from_pk_compressed_slice(&[0u8; 33]), Err(EcPkInvalid {}));
+
+        // Raw ec25519 traits and newtype wrappers.
+        let (raw_sk, raw_pk) = ec25519::SecretKey::generate_keypair();
+        assert_eq!(raw_sk.to_pk().unwrap(), raw_pk);
+        let raw_sig = EcSign::sign(&raw_sk, b"cyphernet");
+        assert_eq!(raw_sig.verify(&raw_pk, b"cyphernet"), Ok(()));
+        assert_eq!(raw_sig.verify(&raw_pk, b"tampered"), Err(EcVerifyError::SignatureMismatch));
+        assert_eq!(
+            ec25519::Signature::from_sig_compressed(raw_sig.to_sig_compressed()).unwrap(),
+            raw_sig
+        );
+        assert_eq!(
+            ec25519::Signature::from_sig_compressed_slice(raw_sig.as_ref()).unwrap(),
+            raw_sig
+        );
+        assert_eq!(ec25519::Signature::from_sig_compressed_slice(&[0u8; 63]), Err(EcSigInvalid {}));
+        assert_eq!(raw_pk.display_fmt(&Encoding::Base16).len(), 64);
+        assert_eq!(raw_sig.display_fmt(&Encoding::Base16).len(), 128);
+
+        let (sk1, pk1) = PrivateKey::generate_keypair();
+        let (sk2, pk2) = PrivateKey::generate_keypair();
+        assert_eq!(sk1.to_pk().unwrap(), pk1);
+        assert_eq!(pk1.partial_cmp(&pk2), Some(pk1.cmp(&pk2)));
+        assert_eq!(sk1.partial_cmp(&sk2), Some(sk1.cmp(&sk2)));
+
+        let sig = sk1.sign(b"message");
+        assert_eq!(<Signature as AsRef<[u8]>>::as_ref(&sig).len(), 64);
+        assert_eq!(Signature::from(*sig), sig);
+        assert_eq!(Signature::from_sig_compressed(sig.to_sig_compressed()).unwrap(), sig);
+        assert_eq!(
+            Signature::from_sig_compressed_slice(<Signature as AsRef<[u8]>>::as_ref(&sig)).unwrap(),
+            sig
+        );
+        assert_eq!(Signature::from_sig_compressed_slice(&[0u8; 63]), Err(EcSigInvalid {}));
+        assert_eq!(Signature::from_sig_compressed_slice(&[0u8; 65]), Err(EcSigInvalid {}));
+
+        assert_eq!(sig.verify(&pk1, b"message"), Ok(()));
+        assert_eq!(sig.verify(&pk1, b"other"), Err(EcVerifyError::SignatureMismatch));
+        assert_eq!(sig.verify(&pk2, b"message"), Err(EcVerifyError::SignatureMismatch));
+
+        let weak_pk = PublicKey::from_pk_compressed_slice(&[0u8; 32]).unwrap();
+        assert_eq!(sig.verify(&weak_pk, b"message"), Err(EcVerifyError::WeakPk));
+
+        let cert = sk1.cert().unwrap();
+        assert_eq!(cert.verify(), Ok(()));
+        let rendered = cert.display_fmt(&CertFormat::new(".", Encoding::Base16));
+        assert_eq!(
+            rendered,
+            format!(
+                "{}.{}",
+                pk1.display_fmt(&Encoding::Base16),
+                cert.sig.display_fmt(&Encoding::Base16)
+            )
+        );
+    }
+
+    #[cfg(feature = "multibase")]
+    #[test]
+    fn ed25519_multibase_human_readable_and_errors() {
+        use std::str::FromStr;
+
+        use crate::EcSerError;
+
+        let (sk, pk) = PrivateKey::generate_keypair();
+        let hr = pk.to_human_readable();
+        assert!(hr.starts_with('z'));
+        assert_eq!(pk.to_string(), hr);
+        assert_eq!(String::from(pk), hr);
+        assert_eq!(PublicKey::from_str(&hr).unwrap(), pk);
+        assert_eq!(PublicKey::try_from(hr).unwrap(), pk);
+
+        // Invalid multibase string.
+        assert!(matches!(PublicKey::from_str("!bad"), Err(EcSerError::DataEncoding(_))));
+
+        // Wrong multicodec prefix.
+        let wrong_codec = multibase::encode(multibase::Base::Base58Btc, [0x00u8; 34]);
+        assert_eq!(
+            PublicKey::from_str(&wrong_codec),
+            Err(EcSerError::DataEncoding(s!("unrecognized multicode type")))
+        );
+
+        // Right multicodec prefix, wrong key length.
+        let short_key = multibase::encode(multibase::Base::Base58Btc, [0xed, 0x01, 0xaa]);
+        assert!(matches!(PublicKey::from_str(&short_key), Err(EcSerError::DataEncoding(_))));
+
+        // Signature Display and FromStr roundtrip + errors.
+        let sig = sk.sign(b"signed payload");
+        let sig_str = sig.to_string();
+        assert!(sig_str.starts_with('z'));
+        assert_eq!(Signature::from_str(&sig_str).unwrap(), sig);
+        assert!(matches!(Signature::from_str("!bad"), Err(EcSerError::DataEncoding(_))));
+        let short_sig = multibase::encode(multibase::Base::Base58Btc, [0x11u8; 10]);
+        assert!(matches!(Signature::from_str(&short_sig), Err(EcSerError::DataEncoding(_))));
+    }
+
+    #[cfg(all(feature = "serde", feature = "multibase"))]
+    #[test]
+    fn ed25519_public_key_serde_roundtrip() {
+        use serde::de::value::{Error as DeError, StrDeserializer};
+        use serde::Deserialize;
+
+        let (_, pk) = PrivateKey::generate_keypair();
+        let encoded = String::from(pk);
+        let restored = PublicKey::deserialize(StrDeserializer::<DeError>::new(&encoded)).unwrap();
+        assert_eq!(restored, pk);
+
+        let bad = PublicKey::deserialize(StrDeserializer::<DeError>::new("!invalid"));
+        assert!(bad.is_err());
+    }
+
+    #[cfg(feature = "pem")]
+    #[test]
+    fn ed25519_pem_and_der_import_export() {
+        let (sk, pk) = PrivateKey::generate_keypair();
+
+        let pk_pem = pk.to_pem();
+        assert!(pk_pem.contains("BEGIN PUBLIC KEY"));
+        assert_eq!(PublicKey::from_pem(&pk_pem).unwrap(), pk);
+        assert_eq!(PublicKey::from_der(&pk.to_der()).unwrap(), pk);
+        assert!(PublicKey::from_pem("not a pem").is_err());
+        assert!(PublicKey::from_der(&[0x00, 0x01, 0x02]).is_err());
+
+        let sk_pem = sk.to_pem();
+        assert!(sk_pem.contains("BEGIN PRIVATE KEY"));
+        assert_eq!(PrivateKey::from_pem(&sk_pem).unwrap(), sk);
+        assert_eq!(PrivateKey::from_der(&sk.to_der()).unwrap(), sk);
+        assert!(PrivateKey::from_pem("not a pem").is_err());
+        assert!(PrivateKey::from_der(&[0x00, 0x01, 0x02]).is_err());
+    }
+}
