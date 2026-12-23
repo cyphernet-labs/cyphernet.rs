@@ -20,8 +20,11 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+//! Error types returned during Noise protocol handshakes and AEAD transport encryption.
+
 use cypher::{EcPkInvalid, EcSkInvalid, EcdhError};
 
+/// Errors occurring during Noise ECDH key operations or AEAD encryption/decryption.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum EncryptionError {
@@ -46,11 +49,17 @@ pub enum EncryptionError {
     ChaCha(chacha20poly1305::aead::Error),
 }
 
+/// Errors occurring when validating wire framing or acts of a Noise handshake protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Display, Error, From)]
 #[display(doc_comments)]
 pub enum HandshakeError {
     /// unexpected version of noise protocol {version} in act {act} of handshake.
-    UnexpectedVersion { version: u8, act: u8 },
+    UnexpectedVersion {
+        /// Version byte encountered in the handshake act.
+        version: u8,
+        /// Handshake act number in which the unexpected version appeared.
+        act: u8,
+    },
 
     /// invalid remote ephemeral pubkey provided during noise handshake.
     InvalidEphemeralPubkey,
@@ -60,11 +69,15 @@ pub enum HandshakeError {
 
     /// invalid length of handshake act {act}: expected {expected}, provided {found}
     InvalidActLen {
+        /// Handshake act number with invalid byte length.
         act: u8,
+        /// Expected byte length for this handshake act.
         expected: usize,
+        /// Actual byte length received.
         found: usize,
     },
 
+    /// underlying ECDH or AEAD error during the handshake
     #[from]
     #[from(chacha20poly1305::aead::Error)]
     #[display(inner)]
@@ -74,10 +87,13 @@ pub enum HandshakeError {
     Complete,
 }
 
+/// Error indicating an attempt to use transport keys or session state before the Noise handshake
+/// has completed.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
 #[display("incomplete Noise handshake")]
 pub struct IncompleteHandshake;
 
+/// Errors returned while advancing [`crate::NoiseState`].
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum NoiseError {
@@ -91,6 +107,7 @@ pub enum NoiseError {
     /// handshake failed and cannot be resumed
     HandshakeFailed,
 
+    /// cryptographic or framing error encountered during handshake processing
     #[display(inner)]
     #[from]
     Encryption(EncryptionError),

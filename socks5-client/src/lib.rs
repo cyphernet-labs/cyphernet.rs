@@ -21,12 +21,62 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![warn(missing_docs)]
 
-//! Pure rust SOCKS5 protocol implementation for a client with zero dependencies.
+//! Minimalistic pure-Rust SANS-IO SOCKS5 client state machine.
 //!
-//! The library is a part of [rust cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet)
-//! and used by it for generic implementation of noise protocol framework abstracted
-//! from the underlying curve.
+//! The library is part of the [Rust Cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet)
+//! and is used to establish outbound TCP connections over SOCKS5 proxies,
+//! including Tor, I2P, and Nym mixnet gateways as well as proxied IP/DNS
+//! targets.
+//!
+//! ## State machine workflow
+//!
+//! [`Socks5`] decouples SOCKS5 wire framing from socket I/O so it can be driven
+//! by blocking `std::net::TcpStream`, non-blocking `mio`/`popol` reactors, or
+//! async runtimes alike:
+//! 1. Construct a session with [`Socks5::with`], passing the target `NetAddr<HostName>` and whether
+//!    proxying should be forced even for direct IP/DNS addresses.
+//! 2. Loop while not in [`Socks5::Active`]: read [`Socks5::next_read_len`] bytes from the proxy
+//!    socket, pass them into [`Socks5::advance`], and write any returned bytes to the proxy socket.
+//!
+//! ## Feature flags
+//!
+//! - `dns`: enables proxying of DNS domain names (`HostName::Dns`).
+//! - `tor`: enables proxying of Tor v3 `.onion` addresses (`HostName::Tor`).
+//! - `i2p`: enables proxying of I2P `.i2p` addresses (`HostName::I2p`).
+//! - `nym`: enables proxying of Nym mixnet addresses (`HostName::Nym`).
+//!
+//! ## Example
+//!
+//! ```
+//! use std::net::{IpAddr, Ipv4Addr};
+//!
+//! use cypheraddr::{HostName, NetAddr};
+//! use socks5_client::Socks5;
+//!
+//! let target = NetAddr::new(HostName::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))), 80);
+//! let mut socks = Socks5::with(target, true);
+//!
+//! // Step 1: send SOCKS5 greeting (VER=5, NMETHODS=1, NO_AUTH=0)
+//! assert_eq!(socks.next_read_len(), 0);
+//! let greeting = socks.advance(&[]).unwrap();
+//! assert_eq!(greeting, vec![0x05, 0x01, 0x00]);
+//!
+//! // Step 2: feed server method selection (VER=5, METHOD=0) and send CONNECT request
+//! assert_eq!(socks.next_read_len(), 2);
+//! let connect_req = socks.advance(&[0x05, 0x00]).unwrap();
+//! assert_eq!(&connect_req[..4], &[0x05, 0x01, 0x00, 0x01]);
+//!
+//! // Step 3: feed first 5 bytes of server reply (VER=5, REP=0, RSV=0, ATYP=IPV4, first IP byte)
+//! assert_eq!(socks.next_read_len(), 5);
+//! assert!(socks.advance(&[0x05, 0x00, 0x00, 0x01, 127]).unwrap().is_empty());
+//!
+//! // Step 4: feed remaining 5 bytes of bound IPv4 + port (0.0.1 : 1080)
+//! assert_eq!(socks.next_read_len(), 5);
+//! assert!(socks.advance(&[0, 0, 1, 0x04, 0x38]).unwrap().is_empty());
+//! assert!(matches!(socks, Socks5::Active(_)));
+//! ```
 
 #[macro_use]
 extern crate amplify;
@@ -41,11 +91,14 @@ pub use error::ServerError;
 
 use crate::encoding::{Encoding, EncodingError, DOMAIN, IPV4, IPV6};
 
+/// Errors produced by the [`Socks5`] client handshake state machine.
 #[derive(Debug, Display, Error, From)]
 #[display(inner)]
 pub enum Error {
+    /// SOCKS5 server rejected the connection request with an error reply code.
     #[from]
     Server(ServerError),
+    /// Wire-level address or protocol encoding/decoding error.
     #[from]
     Encoding(EncodingError),
 
@@ -65,22 +118,47 @@ pub enum Error {
     Closed,
 }
 
+/// SANS-IO state machine representing a client-side SOCKS5 `CONNECT` handshake.
 #[derive(Debug)]
 pub enum Socks5 {
+    /// Initial state holding the destination address and `force_proxy` flag.
     Initial(NetAddr<HostName>, bool),
+    /// Greeting sent; awaiting the 2-byte server authentication method selection before sending
+    /// the `CONNECT` request for the stored destination address.
     Connected(NetAddr<HostName>),
+    /// `CONNECT` request sent; awaiting the initial 5-byte server reply header.
     Awaiting,
+    /// Server accepted the connection; reading the remaining bound address and port bytes using
+    /// the stored `(atyp, first_byte)` prefix.
     Reading(u8, u8),
+    /// Handshake succeeded (or was bypassed when `force_proxy` is `false` and the target does not
+    /// require a proxy); holds the bound or target [`NetAddr<HostName>`].
     Active(NetAddr<HostName>),
+    /// Server rejected the connection with [`ServerError`]; holds the error and the `(atyp,
+    /// first_byte)` prefix of the trailing reply address.
     Rejected(ServerError, u8, u8),
+    /// Handshake terminated due to a protocol or authentication [`enum@Error`].
     Failed(Error),
 }
 
 impl Socks5 {
+    /// Creates a new [`Socks5`] handshake state machine targeting `addr`.
+    ///
+    /// When `force_proxy` is `false` and `addr.requires_proxy()` is `false`, the first call to
+    /// [`Self::advance`] transitions immediately to [`Socks5::Active`] without emitting SOCKS5
+    /// wire traffic.
     pub fn with(addr: impl Into<NetAddr<HostName>>, force_proxy: bool) -> Self {
         Self::Initial(addr.into(), force_proxy)
     }
 
+    /// Advances the SOCKS5 handshake by feeding `input` bytes received from the proxy (of length
+    /// [`Self::next_read_len`]) and returning any outgoing bytes to write to the proxy stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] if the server speaks an unsupported SOCKS version, requires
+    /// authentication, sends a malformed address, or if the state machine has already completed
+    /// ([`Error::Completed`]) or closed ([`Error::Closed`]).
     pub fn advance(&mut self, input: &[u8]) -> Result<Vec<u8>, Error> {
         match self {
             Socks5::Initial(addr, false) if !addr.requires_proxy() => {
@@ -137,6 +215,8 @@ impl Socks5 {
         }
     }
 
+    /// Returns the exact number of bytes that must be read from the proxy stream and supplied to
+    /// the next [`Self::advance`] call (`0` when this side writes first or has finished).
     pub fn next_read_len(&self) -> usize {
         match self {
             Socks5::Initial(_, _) => 0,

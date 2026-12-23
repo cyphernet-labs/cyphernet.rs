@@ -75,22 +75,27 @@ impl FromStr for InetHost {
 #[display(inner)]
 #[non_exhaustive]
 pub enum HostName {
+    /// Standard IPv4 or IPv6 address.
     #[from]
     #[from(Ipv4Addr)]
     #[from(Ipv6Addr)]
     Ip(IpAddr),
 
+    /// Domain Name System (DNS) host name.
     #[cfg(feature = "dns")]
     Dns(String),
 
+    /// Tor v3 `.onion` hidden service address.
     #[cfg(feature = "tor")]
     #[from]
     Tor(super::tor::OnionAddrV3),
 
+    /// I2P destination host address (`.i2p`, `.b32.i2p`, or `.alt` variants).
     #[cfg(feature = "i2p")]
     #[from]
     I2p(super::i2p::I2pAddr),
 
+    /// Nym mixnet destination address.
     #[cfg(feature = "nym")]
     #[from]
     Nym(super::nym::NymAddr),

@@ -20,9 +20,12 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+//! Nym mixnet destination addresses.
+
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+/// 32-byte Nym mixnet destination address.
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct NymAddr([u8; 32]);

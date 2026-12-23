@@ -22,53 +22,77 @@
 
 use cypher::Ecdh;
 
+/// Static key transmission/knowledge pattern for the handshake **initiator** (first character of a
+/// two-letter Noise fundamental pattern name).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display)]
 pub enum InitiatorPattern {
+    /// `N`: **No** static key for the initiator.
     #[display("N")]
     No,
 
+    /// `X`: Static key for the initiator is **transmitted** (`Xmitted`) to the responder during a
+    /// subsequent act under encryption.
     #[display("X")]
     Xmitted,
 
+    /// `K`: Static key for the initiator is **known** to the responder out-of-band (pre-message).
     #[display("K")]
     Known,
 
+    /// `I`: Static key for the initiator is **immediately** transmitted to the responder in the
+    /// first handshake message.
     #[display("I")]
     Immediately,
 }
 
+/// Static key transmission/knowledge pattern for a one-way handshake or for the interactive
+/// handshake **responder** (second character of a two-letter Noise fundamental pattern name).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display)]
 pub enum OneWayPattern {
+    /// `N`: **No** static key for the responder.
     #[display("N")]
     No,
 
+    /// `X`: Static key for the responder is **transmitted** (`Xmitted`) to the initiator during
+    /// the handshake.
     #[display("X")]
     Xmitted,
 
+    /// `K`: Static key for the responder is **known** to the initiator out-of-band (pre-message).
     #[display("K")]
     Known,
 }
 
+/// Pre-message static public key token mixed into the handshake transcript prior to act 1.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display)]
 pub enum PreMsgKeyPat {
+    /// `-> s`: Initiator's static public key is known to the responder before the handshake.
     #[display("-> s")]
     InitiatorStatic,
 
+    /// `<- s`: Responder's static public key is known to the initiator before the handshake.
     #[display("<- s")]
     ResponderStatic,
 
+    /// No pre-message static keys are exchanged prior to the handshake.
     #[display("")]
     Empty,
 }
 
+/// Interactive fundamental Noise handshake pattern combining an [`InitiatorPattern`] with a
+/// responder [`OneWayPattern`] (`NN`, `NK`, `NX`, `XN`, `XK`, `XX`, `KN`, `KK`, `KX`, `IN`, `IK`,
+/// `IX`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display)]
 #[display("{initiator}{responder}")]
 pub struct HandshakePattern {
+    /// Initiator static key pattern (`N`, `X`, `K`, or `I`).
     pub initiator: InitiatorPattern,
+    /// Responder static key pattern (`N`, `X`, or `K`).
     pub responder: OneWayPattern,
 }
 
 impl HandshakePattern {
+    /// Returns the unauthenticated ephemeral-only `NN` handshake pattern.
     pub fn nn() -> Self {
         Self {
             initiator: InitiatorPattern::No,
@@ -76,6 +100,8 @@ impl HandshakePattern {
         }
     }
 
+    /// Returns the ordered sequence of `PreMsgKeyPat` pre-message tokens defined by Noise §7.5
+    /// for this handshake pattern.
     pub fn pre_messages(self) -> &'static [PreMsgKeyPat] {
         match (self.initiator, self.responder) {
             (InitiatorPattern::No, OneWayPattern::No) => &[PreMsgKeyPat::Empty],
@@ -97,6 +123,8 @@ impl HandshakePattern {
         }
     }
 
+    /// Returns the sequence of outgoing `MessagePattern` token slices written by the initiator
+    /// (`is_initiator == true`) or responder (`is_initiator == false`) for this pattern.
     pub fn message_patterns(self, is_initiator: bool) -> &'static [&'static [MessagePattern]] {
         if is_initiator {
             match (self.initiator, self.responder) {
@@ -190,15 +218,24 @@ impl HandshakePattern {
     }
 }
 
+/// Set of local secret keys (`e`, `s`) and remote public keys (`re`, `rs`) held by a party during
+/// a Noise handshake.
 #[derive(Eq, PartialEq)]
 pub struct Keyset<E: Ecdh> {
+    /// Local ephemeral secret key (`e`), typically generated when writing token `"e"`.
     pub e: Option<E>,
+    /// Local static secret key (`s`), provided when the handshake pattern uses a local static key.
     pub s: Option<E>,
+    /// Remote party's ephemeral public key (`re`), populated when reading token `"e"`.
     pub re: Option<E::Pk>,
+    /// Remote party's static public key (`rs`), provided as a pre-message or populated when
+    /// reading token `"s"`.
     pub rs: Option<E::Pk>,
 }
 
 impl<E: Ecdh> Keyset<E> {
+    /// Constructs an empty [`Keyset`] suitable for the `NN` handshake pattern where neither party
+    /// possesses static or pre-shared keys.
     pub fn noise_nn() -> Self {
         Self {
             e: None,
@@ -208,6 +245,13 @@ impl<E: Ecdh> Keyset<E> {
         }
     }
 
+    /// Resolves the public key corresponding to pre-message token `pmkp` from this party's
+    /// perspective (`is_initiator`), or returns `None` for `PreMsgKeyPat::Empty`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the required local static key (`s`) or remote static key (`rs`) is missing from
+    /// this [`Keyset`].
     pub fn pre_message_key(&self, pmkp: PreMsgKeyPat, is_initiator: bool) -> Option<E::Pk> {
         Some(match (pmkp, is_initiator) {
             (PreMsgKeyPat::InitiatorStatic, true) | (PreMsgKeyPat::ResponderStatic, false) => {
@@ -220,39 +264,51 @@ impl<E: Ecdh> Keyset<E> {
         })
     }
 
+    /// Returns a reference to the local static secret key `s`, panicking if it is `None`.
     pub fn expect_s(&self) -> &E { self.s.as_ref().expect("static key must be known") }
 
+    /// Returns a reference to the local ephemeral secret key `e`, panicking if it is `None`.
     pub fn expect_e(&self) -> &E {
         self.e.as_ref().expect("local ephemeral key must be known at this stage")
     }
 
+    /// Returns a reference to the remote ephemeral public key `re`, panicking if it is `None`.
     pub fn expect_re(&self) -> &E::Pk {
         self.re.as_ref().expect("remote ephemeral key must be known at this stage")
     }
 
+    /// Returns a reference to the remote static public key `rs`, panicking if it is `None`.
     pub fn expect_rs(&self) -> &E::Pk {
         self.rs.as_ref().expect("remote static key must be known at this stage")
     }
 }
 
+/// Individual token within a Noise handshake message pattern (Noise §7.1).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display)]
 #[non_exhaustive] // Future specifications might introduce other tokens.
 pub enum MessagePattern {
+    /// `e`: Ephemeral public key transmission token.
     #[display("e")]
     E,
 
+    /// `s`: Static public key transmission token (encrypted if a cipher key is already active).
     #[display("s")]
     S,
 
+    /// `ee`: Diffie-Hellman key agreement between initiator ephemeral and responder ephemeral
+    /// keys.
     #[display("ee")]
     EE,
 
+    /// `es`: Diffie-Hellman key agreement between initiator ephemeral and responder static keys.
     #[display("es")]
     ES,
 
+    /// `se`: Diffie-Hellman key agreement between initiator static and responder ephemeral keys.
     #[display("se")]
     SE,
 
+    /// `ss`: Diffie-Hellman key agreement between initiator static and responder static keys.
     #[display("ss")]
     SS,
     // TODO: Support PSK pattern

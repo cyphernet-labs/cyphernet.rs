@@ -58,6 +58,8 @@ impl WithTruncated for SharedSecret {
     }
 }
 
+/// Noise `CipherState` object (Noise §5.1) managing an optional 32-byte `ChaChaPoly` symmetric key
+/// `k` and 64-bit nonce counter `n`.
 #[derive(Eq, PartialEq, Default)]
 pub struct CipherState {
     k: Option<SharedSecret>,
@@ -65,19 +67,31 @@ pub struct CipherState {
 }
 
 impl CipherState {
+    /// Creates an unkeyed [`CipherState`] (`k = None`, `n = 0`).
     pub fn new() -> Self { CipherState { k: None, n: 0 } }
 
+    /// Sets the symmetric cipher key `k` to `key` and resets the nonce counter `n` to `0`.
     pub fn initialize_key(&mut self, key: SharedSecret) {
         self.k = Some(key);
         self.n = 0;
     }
 
+    /// Returns `true` if a symmetric cipher key has been initialized on this [`CipherState`].
     pub fn has_key(&self) -> bool { self.k.is_some() }
 
+    /// Returns the current 64-bit nonce counter `n`.
     pub fn nonce(&self) -> NoiseNonce { self.n }
 
+    /// Explicitly sets the 64-bit nonce counter `n` (for instance, for out-of-order transport
+    /// protocols).
     pub fn set_nonce(&mut self, nonce: NoiseNonce) { self.n = nonce; }
 
+    /// Encrypts `plaintext` with associated data `ad` using the current key and nonce, incrementing
+    /// the nonce on success.
+    ///
+    /// If no key is initialized (`!self.has_key()`), `plaintext` is returned unencrypted without
+    /// modifying the nonce. Returns [`EncryptionError::ExceedingMaxLength`] if the resulting frame
+    /// exceeds 65,535 bytes, or [`EncryptionError::ChaCha`] if the nonce has reached `u64::MAX`.
     pub fn encrypt_with_ad(
         &mut self,
         ad: &[u8],
@@ -99,6 +113,14 @@ impl CipherState {
             Ok(plaintext.to_vec())
         }
     }
+
+    /// Decrypts and authenticates `ciphertext` with associated data `ad` using the current key and
+    /// nonce, incrementing the nonce only upon successful authentication.
+    ///
+    /// If no key is initialized (`!self.has_key()`), `ciphertext` is returned as-is without
+    /// modifying the nonce. Returns [`EncryptionError::ExceedingMaxLength`] if `ciphertext`
+    /// exceeds 65,535 bytes, or [`EncryptionError::ChaCha`] if authentication fails or the nonce
+    /// has reached `u64::MAX`.
     pub fn decrypt_with_ad(
         &mut self,
         ad: &[u8],
@@ -122,7 +144,10 @@ impl CipherState {
         }
     }
 
-    /// # Panic
+    /// Replaces the current cipher key `k` with a one-way pseudorandomly derived key per Noise
+    /// §4.2 / §11.3 (`REKEY(k)`), leaving the nonce counter unchanged.
+    ///
+    /// # Panics
     ///
     /// Panics if the key was not initialized, i.e. `self.has_key() == false`.
     pub fn rekey(&mut self) {
@@ -131,6 +156,8 @@ impl CipherState {
     }
 }
 
+/// Noise `SymmetricState` object (Noise §5.2) maintaining a [`CipherState`], chaining key `ck`,
+/// and transcript hash `h` during a handshake.
 #[derive(Eq, PartialEq)]
 pub struct SymmetricState<D: Digest> {
     cipher: CipherState,
@@ -140,6 +167,8 @@ pub struct SymmetricState<D: Digest> {
 }
 
 impl<D: Digest> SymmetricState<D> {
+    /// Initializes a [`SymmetricState`] from the ASCII `protocol_name` per Noise §5.2
+    /// (`InitializeSymmetric`).
     pub fn with<const HASHLEN: usize>(protocol_name: String) -> Self {
         debug_assert_eq!(HASHLEN, D::OUTPUT_LEN);
         let len = protocol_name.len();
@@ -159,16 +188,21 @@ impl<D: Digest> SymmetricState<D> {
         }
     }
 
+    /// Mixes `input_key_material` into the chaining key `ck` via HKDF and initializes the inner
+    /// [`CipherState`] key (`MixKey`).
     pub fn mix_key(&mut self, input_key_material: impl AsRef<[u8]>) {
         let (ck, temp_key) = hkdf_2::<D>(self.ck, input_key_material);
         self.ck = ck;
         self.cipher.initialize_key(SharedSecret::with_truncated(temp_key));
     }
 
+    /// Mixes `data` into the handshake transcript hash `h = HASH(h || data)` (`MixHash`).
     pub fn mix_hash(&mut self, data: impl AsRef<[u8]>) {
         self.h = D::digest_concat([self.h.as_ref(), data.as_ref()]);
     }
 
+    /// Mixes pre-shared key material into `ck`, `h`, and the inner [`CipherState`] via 3-output
+    /// HKDF (`MixKeyAndHash`).
     // TODO: Use in PSK
     #[allow(dead_code)]
     pub fn mix_key_and_hash(&mut self, input_key_material: impl AsRef<[u8]>) {
@@ -184,6 +218,11 @@ impl<D: Digest> SymmetricState<D> {
         self.cipher.initialize_key(SharedSecret::with_truncated(temp_k));
     }
 
+    /// Returns the finalized handshake transcript hash `h` for channel binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before [`Self::split`].
     pub fn get_handshake_hash(&self) -> HandshakeHash<D> {
         if !self.was_split {
             panic!(
@@ -194,6 +233,8 @@ impl<D: Digest> SymmetricState<D> {
         self.h
     }
 
+    /// Encrypts `plaintext` using the current handshake hash `h` as associated data and mixes the
+    /// resulting ciphertext into `h` (`EncryptAndHash`).
     pub fn encrypt_and_hash(
         &mut self,
         plaintext: impl AsRef<[u8]>,
@@ -206,6 +247,8 @@ impl<D: Digest> SymmetricState<D> {
         Ok(ciphertext)
     }
 
+    /// Decrypts `ciphertext` using the current handshake hash `h` as associated data and mixes
+    /// `ciphertext` into `h` on success (`DecryptAndHash`).
     pub fn decrypt_and_hash(
         &mut self,
         ciphertext: impl AsRef<[u8]>,
@@ -218,6 +261,8 @@ impl<D: Digest> SymmetricState<D> {
         Ok(plaintext)
     }
 
+    /// Derives a pair of directional transport [`CipherState`] instances `(c1, c2)` from the final
+    /// chaining key `ck` (`Split`).
     pub fn split(&mut self) -> (CipherState, CipherState) {
         // Sets temp_k1, temp_k2 = HKDF(ck, zerolen, 2).
         let (temp_k1, temp_k2) = hkdf_2::<D>(self.ck, []);
@@ -241,6 +286,8 @@ impl<D: Digest> SymmetricState<D> {
     }
 }
 
+/// Noise `HandshakeState` object (Noise §5.3) tracking message patterns, key material, and
+/// `SymmetricState` across handshake acts.
 #[derive(Eq, PartialEq)]
 pub struct HandshakeState<E: Ecdh, D: Digest> {
     state: SymmetricState<D>,
@@ -547,20 +594,35 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
     }
 }
 
+/// High-level SANS-IO state machine driving a Noise handshake through to split transport
+/// [`CipherState`]s.
 #[derive(Eq, PartialEq)]
 pub enum NoiseState<E: Ecdh, D: Digest> {
+    /// Initiator's initial state prior to writing the first handshake message.
     AwaitWrite(HandshakeState<E, D>),
+    /// Handshake in progress awaiting the next incoming message from the remote peer.
     Handshake(HandshakeState<E, D>),
+    /// Terminal state entered after any cryptographic or framing failure during the handshake.
     Failed,
+    /// Handshake completed and split into directional transport ciphers.
     Active {
+        /// [`CipherState`] used to encrypt outgoing transport messages.
         sending_cipher: CipherState,
+        /// [`CipherState`] used to decrypt incoming transport messages.
         receiving_cipher: CipherState,
+        /// Finalized handshake transcript hash `h` suitable for channel binding (e.g. Eidolon).
         handshake_hash: HandshakeHash<D>,
+        /// Remote peer's static public key, if exchanged or known during the handshake.
         remote_static_pubkey: Option<E::Pk>,
     },
 }
 
 impl<E: Ecdh, D: Digest> NoiseState<E, D> {
+    /// Initializes a new [`NoiseState`] machine for `handshake_pattern` as initiator
+    /// (`is_initiator == true`) or responder (`is_initiator == false`), mixing in `prologue` and
+    /// any pre-message keys from `keyset`.
+    ///
+    /// `HASHLEN` must equal `D::OUTPUT_LEN` (`32` or `64`).
     pub fn initialize<const HASHLEN: usize>(
         handshake_pattern: HandshakePattern,
         is_initiator: bool,
@@ -636,6 +698,8 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         }
     }
 
+    /// Returns the finalized [`HandshakeHash`] once the handshake has reached
+    /// [`NoiseState::Active`], or `None` otherwise.
     pub fn get_handshake_hash(&self) -> Option<HandshakeHash<D>> {
         match self {
             NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) | NoiseState::Failed => None,
@@ -643,6 +707,9 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         }
     }
 
+    /// Returns the remote peer's static public key once the handshake has reached
+    /// [`NoiseState::Active`] (if the handshake pattern included a remote static key), or `None`
+    /// otherwise.
     pub fn get_remote_static_key(&self) -> Option<E::Pk> {
         match self {
             NoiseState::AwaitWrite(_) | NoiseState::Handshake(_) | NoiseState::Failed => None,

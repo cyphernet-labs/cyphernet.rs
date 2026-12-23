@@ -20,6 +20,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+//! Tor version 3 `.onion` hidden service addresses.
+
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
@@ -29,8 +31,12 @@ use cypher::{EcPk, EcPkInvalid};
 use sha3::Digest;
 
 const ALPHABET: Alphabet = Alphabet::RFC4648 { padding: false };
+/// Length in bytes of a binary-encoded Tor v3 onion address (`32`-byte Ed25519 public key +
+/// `2`-byte SHA3-256 checksum + `1`-byte version `0x03`).
 pub const ONION_V3_RAW_LEN: usize = 35;
 
+/// Tor version 3 `.onion` hidden service address backed by an Ed25519 public key and 2-byte
+/// SHA3-256 checksum.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 #[cfg_attr(
     feature = "serde",
@@ -58,6 +64,7 @@ impl From<OnionAddrV3> for PublicKey {
     fn from(onion: OnionAddrV3) -> Self { onion.pk }
 }
 
+/// Errors occurring when decoding an [`OnionAddrV3`] from raw binary bytes.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[display(doc_comments)]
@@ -74,8 +81,11 @@ pub enum OnionAddrDecodeError {
 }
 
 impl OnionAddrV3 {
+    /// Extracts the underlying Ed25519 [`PublicKey`] encoded in this onion address.
     pub fn into_public_key(self) -> PublicKey { self.pk }
 
+    /// Decodes a 35-byte binary Tor v3 onion address (`pubkey || checksum || 0x03`), verifying the
+    /// version byte, public key, and SHA3-256 checksum.
     pub fn from_raw_bytes(bytes: [u8; ONION_V3_RAW_LEN]) -> Result<Self, OnionAddrDecodeError> {
         let mut pk = [0u8; 32];
         let mut checksum = [0u8; 2];
@@ -99,6 +109,8 @@ impl OnionAddrV3 {
         Ok(addr)
     }
 
+    /// Encodes this [`OnionAddrV3`] into its canonical 35-byte binary layout (`pubkey || checksum
+    /// || 0x03`).
     pub fn into_raw_bytes(self) -> [u8; ONION_V3_RAW_LEN] {
         let mut data = [0u8; ONION_V3_RAW_LEN];
         data[..32].copy_from_slice(self.pk.as_slice());
@@ -107,9 +119,11 @@ impl OnionAddrV3 {
         data
     }
 
+    /// Returns the 16-bit truncated SHA3-256 checksum embedded in this onion address.
     pub fn checksum(self) -> u16 { self.checksum }
 }
 
+/// Errors occurring when parsing an [`OnionAddrV3`] from a `<base32>.onion` string.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[display(doc_comments)]
@@ -128,8 +142,11 @@ pub enum OnionAddrParseError {
 
     /// onion address {addr} has an invalid checksum {found} instead of {expected}.
     InvalidChecksum {
+        /// Checksum computed from the public key and version byte.
         expected: u16,
+        /// Checksum encoded in the parsed onion address.
         found: u16,
+        /// Original onion address string that failed validation.
         addr: String,
     },
 

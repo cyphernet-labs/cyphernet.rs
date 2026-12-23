@@ -77,6 +77,7 @@ impl EcSk for ec25519::x25519::SecretKey {
 // ============================================================================
 // Key newtypes
 
+/// 32-byte shared secret output produced by X25519 Diffie-Hellman key agreement.
 #[derive(Wrapper, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug, From)]
 #[wrapper(Deref)]
 pub struct SharedSecret([u8; 32]);
@@ -86,11 +87,14 @@ impl AsRef<[u8]> for SharedSecret {
 }
 
 impl SharedSecret {
+    /// Returns an all-zero 32-byte [`SharedSecret`].
     pub fn empty() -> Self { SharedSecret([0u8; 32]) }
 
+    /// Checks whether this [`SharedSecret`] consists entirely of zero bytes.
     pub fn is_empty(self) -> bool { self == Self::empty() }
 }
 
+/// Curve25519 Montgomery public key used for X25519 Diffie-Hellman key exchange.
 #[derive(Wrapper, Copy, Clone, PartialEq, Eq, Hash, Debug, From)]
 #[wrapper(Deref)]
 // TODO: Do serde
@@ -134,6 +138,7 @@ impl MultiDisplay<Encoding> for PublicKey {
     fn display_fmt(&self, f: &Encoding) -> Self::Display { self.0.display_fmt(f) }
 }
 
+/// Curve25519 secret key used for X25519 Diffie-Hellman key exchange.
 #[derive(Wrapper, Clone, PartialEq, Eq, Hash, Debug, From)]
 #[wrapper(Deref)]
 pub struct PrivateKey(#[from] ec25519::x25519::SecretKey);

@@ -29,18 +29,23 @@ use crate::{Addr, AddrParseError, Host, Localhost, ToSocketAddr};
 #[cfg(feature = "dns")]
 use crate::{HostName, InetHost};
 
+/// Network endpoint address combining a [`Host`] with an explicit TCP/UDP `port`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct NetAddr<H: Host> {
+    /// Target host name or network address.
     pub host: H,
+    /// Service port number.
     pub port: u16,
 }
 
 impl<H: Host> NetAddr<H> {
+    /// Constructs a new [`NetAddr`] from the given `host` and `port`.
     pub fn new(host: H, port: u16) -> Self { Self { host, port } }
 }
 
 impl<H: Localhost> NetAddr<H> {
+    /// Constructs a [`NetAddr`] pointing to [`Localhost::localhost()`] on `port`.
     pub fn localhost(port: u16) -> Self {
         Self {
             host: H::localhost(),
@@ -124,6 +129,9 @@ impl From<NetAddr<InetHost>> for NetAddr<HostName> {
 
 #[cfg(feature = "dns")]
 impl NetAddr<HostName> {
+    /// Returns the OS-resolvable [`NetAddr<InetHost>`] to open a TCP connection to: either this
+    /// address directly (for IP and DNS hosts) or `proxy_addr` (for overlay hosts such as Tor,
+    /// I2P, or Nym).
     pub fn connection_addr(&self, proxy_addr: NetAddr<InetHost>) -> NetAddr<InetHost> {
         match &self.host {
             HostName::Ip(ip) => NetAddr::new(InetHost::Ip(*ip), self.port),
@@ -169,14 +177,18 @@ impl ToSocketAddrs for NetAddr<InetHost> {
     }
 }
 
+/// Network address with an optional port that defaults to `DEFAULT_PORT` when omitted.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PartialAddr<H: Host, const DEFAULT_PORT: u16> {
+    /// Target host name or network address.
     pub host: H,
+    /// Optional explicit port; when `None`, [`Addr::port`] returns `DEFAULT_PORT`.
     pub port: Option<u16>,
 }
 
 impl<H: Localhost, const DEFAULT_PORT: u16> PartialAddr<H, DEFAULT_PORT> {
+    /// Constructs a [`PartialAddr`] pointing to [`Localhost::localhost()`] with an optional `port`.
     pub fn localhost(port: Option<u16>) -> Self {
         Self {
             host: H::localhost(),

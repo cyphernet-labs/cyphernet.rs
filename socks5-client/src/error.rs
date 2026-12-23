@@ -20,6 +20,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+/// Reply error codes returned by a SOCKS5 proxy server (RFC 1928 `0x01..=0x08` and Tor extended
+/// onion service error codes `0xF0..=0xF7`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error)]
 #[display(doc_comments)]
 #[repr(u8)]

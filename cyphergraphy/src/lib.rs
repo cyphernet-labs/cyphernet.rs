@@ -21,9 +21,62 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![warn(missing_docs)]
 
 //! Implementation-independent abstractions for main cryptographic algorithms
-//! used for end-to-end encryption and authorization.
+//! used in end-to-end encryption and authentication.
+//!
+//! Note that while the Cargo package is named `cyphergraphy`, the library crate
+//! name is `cypher` (`use cypher::*;`). It is also re-exported at the root of
+//! the `cyphernet` umbrella crate.
+//!
+//! ## Provided abstractions
+//!
+//! - **Elliptic-curve primitives**: [`EcPk`] (public keys), [`EcSk`] (secret keys), [`Ecdh`]
+//!   (Diffie-Hellman key agreement), [`EcSig`] (signatures), and [`EcSign`] (signing keys), along
+//!   with self-signed public key certificates ([`Cert`] and [`CertFormat`]).
+//! - **Curve implementations**:
+#![cfg_attr(
+    feature = "x25519",
+    doc = "  - [`x25519`] *(feature `x25519`)*: Curve25519 keys and X25519 ECDH key agreement."
+)]
+#![cfg_attr(
+    not(feature = "x25519"),
+    doc = "  - `x25519` *(feature `x25519`)*: Curve25519 keys and X25519 ECDH key agreement."
+)]
+#![cfg_attr(
+    feature = "ed25519",
+    doc = "  - [`ed25519`] *(feature `ed25519`)*: Edwards25519 keys and Ed25519 EdDSA signatures."
+)]
+#![cfg_attr(
+    not(feature = "ed25519"),
+    doc = "  - `ed25519` *(feature `ed25519`)*: Edwards25519 keys and Ed25519 EdDSA signatures."
+)]
+//! - **Cryptographic digests**: [`Digest`], [`Digest32`], [`Digest64`], [`KeyedDigest`],
+//!   [`HmacDigest`], generic [`Hmac`], and `Sha256` *(feature `sha2`)*.
+//! - **Multi-format display**: [`display::Encoding`] and [`display::MultiDisplay`] for formatting
+//!   keys, signatures, and certificates in hexadecimal, Base32, Base58, Base64, or Multibase
+//!   *(feature `multibase`)*.
+//!
+//! ## Feature flags
+//!
+//! - `x25519`: enables `x25519` Curve25519 ECDH implementation.
+//! - `ed25519`: enables `ed25519` Edwards25519 EdDSA implementation and key generation.
+//! - `ec25519`: enables base Curve25519/Ed25519 error conversions via `ec25519`.
+//! - `keygen_25519`: enables random key generation for 25519 curves.
+//! - `secp256k1`, `keygen_secp256k1`, `bip340`: Secp256k1 curve and BIP340 Schnorr feature flags.
+//! - `sha2`, `sha3`, `blake3`: cryptographic hash function backends.
+//! - `multibase`: human-readable Base32/Base58/Base64/Multibase key and signature encodings.
+//! - `pem`: PEM and DER import/export for Ed25519 keys.
+//! - `serde`: `serde` serialization and deserialization support.
+//!
+//! ## Example
+//!
+//! ```
+//! use cypher::display::Encoding;
+//!
+//! assert_eq!(Encoding::Base16.encode(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+//! ```
 
 #[macro_use]
 extern crate amplify;
@@ -46,21 +99,25 @@ pub use digest::*;
 
 use crate::display::{Encoding, MultiDisplay};
 
+/// Error indicating that raw bytes do not represent a valid elliptic-curve secret key.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
 #[display("invalid secret key")]
 #[non_exhaustive]
 pub struct EcSkInvalid {}
 
+/// Error indicating that raw bytes do not represent a valid elliptic-curve public key.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
 #[display("invalid public key")]
 #[non_exhaustive]
 pub struct EcPkInvalid {}
 
+/// Error indicating that raw bytes do not represent a valid elliptic-curve signature.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
 #[display("invalid signature data")]
 #[non_exhaustive]
 pub struct EcSigInvalid {}
 
+/// Errors occurring during elliptic-curve Diffie-Hellman (ECDH) key agreement.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 #[non_exhaustive]
@@ -68,18 +125,23 @@ pub enum EcdhError {
     /// public key provided for the ECDH is a weak key
     WeakPk,
 
+    /// invalid public key provided for ECDH
     #[display(inner)]
     #[from]
     InvalidPk(EcPkInvalid),
 
+    /// invalid secret key provided for ECDH
     #[display(inner)]
     #[from]
     InvalidSk(EcSkInvalid),
 }
 
+/// Errors occurring during serialization, deserialization, or string parsing of elliptic-curve
+/// keys and signatures.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum EcSerError {
+    /// I/O error while reading or writing key material
     #[display(inner)]
     #[from]
     Io(amplify::IoError),
@@ -87,6 +149,7 @@ pub enum EcSerError {
     /// public key has invalid length {0}
     InvalidKeyLength(usize),
 
+    /// decoded bytes do not form a valid public key
     #[display(inner)]
     #[from]
     InvalidKey(EcPkInvalid),
@@ -95,16 +158,19 @@ pub enum EcSerError {
     DataEncoding(String),
 }
 
+/// Errors occurring during elliptic-curve signature verification.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum EcVerifyError {
     /// public key provided for the ECDH is weak key
     WeakPk,
 
+    /// public key used for verification is invalid
     #[display(inner)]
     #[from]
     InvalidPk(EcPkInvalid),
 
+    /// signature data is malformed
     #[display(inner)]
     #[from]
     InvalidSignature(EcSigInvalid),
@@ -120,16 +186,26 @@ pub enum EcVerifyError {
 ///
 /// The type provides no guarantees on the key validity upon deserialization.
 pub trait EcPk: Clone + Eq + Send + Debug + MultiDisplay<Encoding> {
+    /// Length of the compressed public key representation in bytes.
     const COMPRESSED_LEN: usize;
+    /// Canonical name of the underlying elliptic curve (e.g. `"Curve25519"`, `"Edwards25519"`).
     const CURVE_NAME: &'static str;
 
+    /// Fixed-size compressed byte representation of the public key.
     // TODO: When generic_const_exprs arrive switch to Self::COMPRESSED_LEN arrays
     type Compressed: Copy + Sized + Eq + Ord + Hash + AsRef<[u8]> + Send + Debug + Display;
 
+    /// Returns the standard generator (base point) of the elliptic curve.
     fn base_point() -> Self;
 
+    /// Serializes the public key into its compressed fixed-size byte representation.
     fn to_pk_compressed(&self) -> Self::Compressed;
+    /// Reconstructs a public key from its compressed representation.
     fn from_pk_compressed(pk: Self::Compressed) -> Result<Self, EcPkInvalid>;
+    /// Reconstructs a public key from a byte slice containing its compressed representation.
+    ///
+    /// Returns [`EcPkInvalid`] if `slice.len() != Self::COMPRESSED_LEN` or if the key bytes are
+    /// invalid for this curve.
     fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid>;
 }
 
@@ -139,64 +215,91 @@ pub trait EcPk: Clone + Eq + Send + Debug + MultiDisplay<Encoding> {
 ///
 /// The type provides no guarantees on the key validity upon deserialization.
 pub trait EcSk: Clone + Eq + Send {
+    /// Public key type corresponding to this secret key.
     type Pk: EcPk;
 
+    /// Randomly generates a fresh secret/public keypair using a cryptographically secure RNG.
     fn generate_keypair() -> (Self, Self::Pk)
     where Self: Sized;
+    /// Derives the corresponding public key from this secret key.
     fn to_pk(&self) -> Result<Self::Pk, EcSkInvalid>;
 }
 
-/// Marker trait for elliptic-curve based signatures
+/// Trait for elliptic-curve based cryptographic signatures.
 pub trait EcSig: Clone + Eq + Sized + Send + AsRef<[u8]> + Debug + MultiDisplay<Encoding> {
+    /// Length of the compressed signature representation in bytes.
     const COMPRESSED_LEN: usize;
 
+    /// Public key type used to verify this signature.
     type Pk: EcPk;
+    /// Fixed-size compressed byte representation of the signature.
     // TODO: When generic_const_exprs arrive switch to Self::COMPRESSED_LEN arrays
     type Compressed: Copy + Sized + Send + AsRef<[u8]>;
 
+    /// Serializes the signature into its compressed fixed-size representation.
     fn to_sig_compressed(&self) -> Self::Compressed;
+    /// Reconstructs a signature from its compressed representation.
     fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid>;
+    /// Reconstructs a signature from a byte slice containing its compressed representation.
+    ///
+    /// Returns [`EcSigInvalid`] if the slice length or signature encoding is invalid.
     fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid>;
 
+    /// Verifies this signature over `msg` against the given public key `pk`.
     fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError>;
 }
 
-/// Elliptic-curve based public key type which can be used for ECDH.
+/// Elliptic-curve secret key type which can be used for Diffie-Hellman key agreement (ECDH).
 ///
 /// # Safety
 ///
 /// The type provides no guarantees on the key validity upon deserialization.
 pub trait Ecdh: EcSk {
+    /// Shared secret output produced by the ECDH computation.
     type SharedSecret: Copy + Eq + Sized + Send + AsRef<[u8]>;
 
+    /// Computes the shared Diffie-Hellman secret between `self` and the remote peer's public key
+    /// `pk`.
     fn ecdh(&self, pk: &Self::Pk) -> Result<Self::SharedSecret, EcdhError>;
 }
 
-/// Signature scheme trait
+/// Elliptic-curve signing secret key trait.
 pub trait EcSign: EcSk {
+    /// Signature type produced by this signing key.
     type Sig: EcSig<Pk = Self::Pk>;
 
+    /// Creates a self-signed [`Cert`] binding the public key derived from `self` by signing its
+    /// compressed public key bytes.
     fn cert(&self) -> Result<Cert<Self::Sig>, EcSkInvalid> {
         let pk = self.to_pk()?;
         let sig = self.sign(pk.to_pk_compressed());
         Ok(Cert { pk, sig })
     }
+    /// Signs `msg` using this secret key and returns the resulting signature.
     fn sign(&self, msg: impl AsRef<[u8]>) -> Self::Sig;
 }
 
+/// Display formatting configuration for rendering a [`Cert`] via [`MultiDisplay`].
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct CertFormat {
+    /// Binary-to-text encoding applied to both the public key and the signature.
     pub enc: Encoding,
+    /// Separator placed between the encoded public key and the encoded signature.
     pub sep: &'static str,
 }
 
 impl CertFormat {
+    /// Constructs a new [`CertFormat`] using the given separator `sep` and [`Encoding`] `enc`.
     pub fn new(sep: &'static str, enc: Encoding) -> Self { CertFormat { enc, sep } }
 }
 
+/// Self-signed public key certificate consisting of an elliptic-curve public key and a signature
+/// over its compressed representation.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct Cert<S: EcSig> {
+    /// Identity public key.
     pub pk: S::Pk,
+    /// Self-signature over `pk.to_pk_compressed()`.
     pub sig: S,
 }
 
@@ -212,6 +315,7 @@ where
 }
 
 impl<S: EcSig> Cert<S> {
+    /// Verifies that `self.sig` is a valid signature by `self.pk` over its compressed bytes.
     pub fn verify(&self) -> Result<(), EcVerifyError> {
         self.sig.verify(&self.pk, self.pk.to_pk_compressed())
     }

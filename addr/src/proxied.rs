@@ -32,11 +32,12 @@ type DefaultAddr = NetAddr<InetHost>;
 #[cfg(not(feature = "dns"))]
 type DefaultAddr = NetAddr<IpAddr>;
 
-/// An host which should be accessed via a proxy - or accessed directly.
+/// A host which may be accessed either directly (`Native`) or through an explicit proxy `P`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, From)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum ProxiedHost<P: ToSocketAddrs + Addr = DefaultAddr> {
+    /// Clearnet IP or DNS host accessed directly without a proxy.
     #[cfg(feature = "dns")]
     #[from]
     #[from(IpAddr)]
@@ -44,23 +45,29 @@ pub enum ProxiedHost<P: ToSocketAddrs + Addr = DefaultAddr> {
     #[from(std::net::Ipv6Addr)]
     Native(InetHost),
 
+    /// IP address accessed directly without a proxy.
     #[cfg(not(feature = "dns"))]
     #[from(IpAddr)]
     #[from(std::net::Ipv4Addr)]
     #[from(std::net::Ipv6Addr)]
     Native(IpAddr),
 
+    /// IP address accessed through proxy `P`.
     Ip(IpAddr, P),
 
+    /// DNS domain name accessed through proxy `P`.
     #[cfg(feature = "dns")]
     Dns(String, P),
 
+    /// Tor v3 `.onion` address accessed through proxy `P`.
     #[cfg(feature = "tor")]
     Tor(super::tor::OnionAddrV3, P),
 
+    /// I2P destination address accessed through proxy `P`.
     #[cfg(feature = "i2p")]
     I2p(super::i2p::I2pAddr, P),
 
+    /// Nym mixnet destination address accessed through proxy `P`.
     #[cfg(feature = "nym")]
     Nym(super::nym::NymAddr, P),
 }
@@ -70,6 +77,7 @@ impl<P: ToSocketAddrs + Addr> Host for ProxiedHost<P> {
 }
 
 impl<P: ToSocketAddrs + Addr> ProxiedHost<P> {
+    /// Wraps `host` so that connections to it are routed through `proxy`.
     pub fn with_proxy(host: HostName, proxy: P) -> Self {
         match host {
             HostName::Ip(ip) => ProxiedHost::Ip(ip, proxy),
@@ -84,6 +92,7 @@ impl<P: ToSocketAddrs + Addr> ProxiedHost<P> {
         }
     }
 
+    /// Returns a reference to the configured proxy address, or `None` for [`ProxiedHost::Native`].
     pub fn proxy(&self) -> Option<&P> {
         match self {
             ProxiedHost::Native(_) => None,
@@ -100,17 +109,20 @@ impl<P: ToSocketAddrs + Addr> ProxiedHost<P> {
     }
 }
 
-/// An address which must be accessed through proxy. Usually this is SOCLS5
-/// proxy, but at the type level there is no information about the specific
-/// proxy type which should be used (however they may contained within the
-/// generic type parameter `A`).
+/// An address which must be accessed through a proxy (typically SOCKS5).
+///
+/// At the type level there is no restriction on the proxy protocol, although specific proxy
+/// semantics may be carried by the generic address type `A`.
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ProxiedAddr<A: Addr = NetAddr<HostName>> {
+    /// Network address of the proxy server.
     #[cfg(feature = "dns")]
     pub proxy_addr: NetAddr<InetHost>,
+    /// Socket address of the proxy server.
     #[cfg(not(feature = "dns"))]
     pub proxy_addr: std::net::SocketAddr,
+    /// Destination address reached via the proxy.
     pub remote_addr: A,
 }
 

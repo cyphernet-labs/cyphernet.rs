@@ -21,35 +21,72 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![warn(missing_docs)]
 
-//! Rust library providing a set of address data types with minimal dependencies
-//! which allow simple use of.
-//! - Tor, Nym, I2P and other mix networks and SOCKS proxies;
-//! - P2P addresses with node public keys.
+//! Network address types with minimal dependencies supporting SOCKS proxies,
+//! mix networks (Tor, I2P, Nym), and peer-to-peer node public keys.
 //!
-//! The crate may be used in a way that prevents using DNS names (outside mixnet
-//! scope).
+//! By keeping DNS support behind the non-default `dns` feature flag,
+//! applications can guarantee at compile time that clearnet DNS resolution
+//! cannot occur accidentally outside of a mixnet or proxy context.
 //!
-//! The library is a part of [rust cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet).
-//! Cyphernet is a set of libraries for privacy-preserving networking & internet
-//! applications.
+//! The library is part of the [Rust Cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet)
+//! for privacy-preserving networking and internet applications.
 //!
-//! Network addresses provided by the library include the following types:
-//! * [`InetHost`] - IP addr or DNS name
-//! * [`HostName`] - IP, DNS, Tor, I2P, Nym host name (no port or proxy information)
-//! * [`NetAddr`] - any type of host name + port information
-//! * [`PartialAddr`] - any type of host name + optional port, which defaults to generic const if
-//!   not provided
-//! * [`PeerAddr`] - any of the above addresses + node public key for authentication
-//! * [`ProxiedHost`] - host name + proxy (there are IP/DNS w/o proxy and with proxy)
-//! * [`ProxiedAddr`] - any of the above addresses + proxy (thus IP/DNS is always proxied)
+//! ## Address types
+#![cfg_attr(
+    feature = "dns",
+    doc = "* [`InetHost`] - IP address or DNS domain name resolvable by the operating system."
+)]
+#![cfg_attr(
+    not(feature = "dns"),
+    doc = "* `InetHost` *(requires `dns` feature)* - IP address or DNS domain name resolvable by \
+           the operating system."
+)]
+//! * [`HostName`] - IP, DNS, Tor, I2P, or Nym host name (without port or proxy information).
+//! * [`NetAddr`] - host name paired with a mandatory TCP/UDP port number.
+//! * [`PartialAddr`] - host name paired with an optional port number that falls back to a
+//!   compile-time `const DEFAULT_PORT: u16`.
+#![cfg_attr(
+    any(feature = "p2p-ed25519", feature = "p2p-secp256k1"),
+    doc = "* [`PeerAddr`] - network address paired with a cryptographic node public key \
+           (`id@addr`) for peer authentication."
+)]
+#![cfg_attr(
+    not(any(feature = "p2p-ed25519", feature = "p2p-secp256k1")),
+    doc = "* `PeerAddr` *(requires `p2p-ed25519` or `p2p-secp256k1` feature)* - network address \
+           paired with a cryptographic node public key (`id@addr`) for peer authentication."
+)]
+//! * [`ProxiedHost`] - host name that is accessed either natively or through a designated proxy.
+//! * [`ProxiedAddr`] - remote network address paired with an explicit proxy endpoint.
 //!
-//! The library tries to minimize number of dependencies. Most of its
-//! functionality is available via non-default features, like:
-//! - `mixnets`: supports for mixnet network addresses, including `tor`, `nym`, `i2p` (may require
-//!   additional crypto libraries for parsing public keys)
-//! - `serde`: encoding for addresses types
-//! - `dns`: enable use of DNS names alongside IP addresses and mixnet names.
+//! ## Feature flags
+//!
+//! Most optional network overlays and encodings are opt-in to keep compile
+//! times and dependencies minimal:
+//! - `dns`: enables `InetHost` and DNS domain variants in [`HostName`] and [`ProxiedHost`].
+//! - `tor`: enables Tor v3 `.onion` addresses (`tor::OnionAddrV3`).
+//! - `i2p`: enables I2P `.i2p`, `.b32.i2p`, and `.i2p.alt` addresses (`i2p::I2pAddr`).
+//! - `nym`: enables Nym mixnet addresses (`nym::NymAddr`).
+//! - `p2p-ed25519`: enables Ed25519 peer public key support for `PeerAddr`.
+//! - `p2p-secp256k1`: enables Secp256k1 peer public key support for `PeerAddr`.
+//! - `serde`: enables `serde` serialization and deserialization for address types.
+//!
+//! ## Example
+//!
+//! ```
+//! use std::net::IpAddr;
+//! use std::str::FromStr;
+//!
+//! use cypheraddr::{Addr, Host, NetAddr, PartialAddr};
+//!
+//! let addr = NetAddr::<IpAddr>::from_str("127.0.0.1:8080").unwrap();
+//! assert_eq!(addr.port(), 8080);
+//! assert!(!addr.requires_proxy());
+//!
+//! let partial = PartialAddr::<IpAddr, 9735>::from_str("127.0.0.1").unwrap();
+//! assert_eq!(partial.port(), 9735);
+//! ```
 
 #[macro_use]
 extern crate amplify;
@@ -77,8 +114,10 @@ pub use net::{NetAddr, PartialAddr};
 pub use p2p::{PeerAddr, PeerAddrParseError};
 pub use proxied::{ProxiedAddr, ProxiedHost};
 
-/// Marker trait for all types of host names.
+/// Trait implemented by all host name and network address types.
 pub trait Host {
+    /// Returns `true` if connecting to this host requires routing through a proxy (such as SOCKS5
+    /// for Tor, I2P, or Nym overlay addresses).
     fn requires_proxy(&self) -> bool;
 }
 
@@ -108,7 +147,7 @@ impl Host for std::net::SocketAddrV6 {
 
 /// Trait for address types which can represent a localhost address.
 pub trait Localhost: Host {
-    /// Returns a localhost address expressed by the means of this specofic
+    /// Returns a localhost address expressed by the means of this specific
     /// address type.
     fn localhost() -> Self;
 }
@@ -125,7 +164,7 @@ impl Localhost for std::net::Ipv6Addr {
     fn localhost() -> Self { std::net::Ipv6Addr::LOCALHOST }
 }
 
-/// Marker trait for all network addresses which can be connected to.
+/// Trait for network addresses that include a service port number.
 pub trait Addr: Host {
     /// Port number for the service.
     fn port(&self) -> u16;
@@ -148,13 +187,16 @@ impl Addr for std::net::SocketAddrV6 {
     fn port(&self) -> u16 { std::net::SocketAddrV6::port(self) }
 }
 
-/// Trait for the types which are able to return socket address to connect to.
-/// NBL In case of a proxied addresses this should be an address of the proxy,
+/// Trait for types able to return an OS-level [`std::net::SocketAddr`] to connect to.
+///
+/// NB: In case of proxied addresses this should be the socket address of the proxy,
 /// not the destination host.
 ///
 /// The trait is required since the socket address has to be constructed from a
 /// type reference without cloning.
 pub trait ToSocketAddr {
+    /// Converts `self` into the [`std::net::SocketAddr`] used for establishing a socket
+    /// connection.
     fn to_socket_addr(&self) -> std::net::SocketAddr;
 }
 

@@ -1,4 +1,4 @@
-# Cyphergraphy: Implementation-independent abstractions for main cryptographic algorithms
+# Cyphergraphy: implementation-independent abstractions for cryptographic algorithms
 
 ![Build](https://github.com/Cyphernet-DAO/rust-cyphernet/workflows/Build/badge.svg)
 ![Tests](https://github.com/Cyphernet-DAO/rust-cyphernet/workflows/Tests/badge.svg)
@@ -7,27 +7,97 @@
 
 [![crates.io](https://img.shields.io/crates/v/cyphergraphy)](https://crates.io/crates/cyphergraphy)
 [![Docs](https://docs.rs/cyphergraphy/badge.svg)](https://docs.rs/cyphergraphy)
-[![Apache-2 licensed](https://img.shields.io/crates/l/cyphergraphy)](./LICENSE)
+[![Apache-2 licensed](https://img.shields.io/crates/l/cyphergraphy)](../LICENSE)
+
+Implementation-independent traits and wrapper types for elliptic-curve key
+exchange, digital signatures, self-signed identity certificates, and
+cryptographic digests used in end-to-end encrypted and authenticated networking.
+
+The library is part of the [Rust Cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet)
+and provides the foundational cryptographic traits consumed by `cypheraddr`,
+`eidolon-auth`, and `noise-framework`.
+
+> **Note:** The Cargo package is named `cyphergraphy`, while its Rust library
+> target is named `cypher` (`use cypher::*;`).
 
 
 ## Overview
 
-Implementation-independent abstractions for main cryptographic algorithms used 
-for end-to-end encryption and authorization:
-- Algorithms based on Edwards curves:
-  - ECDH with X25519 scheme using Curve25519 keys
-  - EdDSA signatures with Ed25519 sheme using Edwards25519 keys
-- Algorithms based on NSA Secp256k1 curve:
-  - ECDH with normal Secp256k1 keys
-  - ECDSA signatures with normal Secp256k1 keys
-  - Schnorr signatures with BIP340 scheme and x-only public keys
-- Digest algorithms with a unified API
-  - SHA2: SHA256 & SHA512
-  - SHA3: SHA3-256 & SHA3-512
-  - Blake3
+`cyphergraphy` decouples higher-level network protocols from specific
+cryptographic backend crates through a small set of core traits:
 
-The library is a part of [rust cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet)
-and used by other libraries of the suite for handling internet addresses.
+- **Elliptic-curve primitives**
+  - `EcPk` and `EcSk`: public and secret keys with compressed byte conversions
+    and keypair generation.
+  - `Ecdh`: elliptic-curve Diffie-Hellman shared secret derivation.
+  - `EcSig` and `EcSign`: cryptographic signature representation, signing, and
+    verification.
+  - `Cert` and `CertFormat`: self-signed public key certificates binding a
+    public key to a signature over its compressed bytes.
+- **Curve implementations**
+  - `cypher::x25519`: ECDH key agreement over Curve25519 (`PublicKey`,
+    `PrivateKey`, `SharedSecret`).
+  - `cypher::ed25519`: EdDSA signatures over Edwards25519 (`PublicKey`,
+    `PrivateKey`, `Signature`), including DID `did:key` Multibase/Multicodec
+    human-readable encoding and optional PEM/DER support.
+- **Cryptographic digests**
+  - `Digest`, `Digest32`, `Digest64`, `KeyedDigest`, and `HmacDigest` traits.
+  - Generic RFC 2104 `Hmac<D>` construction over any `Digest` engine.
+  - `Sha256` implementation (behind the `sha2` feature).
+- **Parameterized formatting**
+  - `display::Encoding` and `display::MultiDisplay` for rendering keys,
+    signatures, and certificates in Base16 (hex), Base32, Base58, Base64, or
+    Multibase.
+
+
+## Feature flags
+
+None of the cryptographic backends are enabled by default in order to keep the
+dependency footprint minimal.
+
+| Feature | Description |
+| --- | --- |
+| `x25519` | Enables `cypher::x25519` Curve25519 keys and X25519 ECDH |
+| `ed25519` | Enables `cypher::ed25519` Edwards25519 keys, Ed25519 signatures, and key generation |
+| `keygen_25519` | Enables random key generation on Curve25519 / Edwards25519 |
+| `ec25519` | Enables base `ec25519` error conversions |
+| `secp256k1` | Pulls in `secp256k1` support |
+| `keygen_secp256k1` | Enables random key generation with `secp256k1` |
+| `bip340` | Enables `secp256k1` BIP340 Schnorr feature gate |
+| `sha2` | Enables `Sha256` implementation of `Digest` |
+| `sha3` | Enables optional `sha3` dependency |
+| `blake3` | Enables optional `blake3` dependency |
+| `multibase` | Enables Base32, Base58, Base64, Multibase, and `did:key`-style `Display`/`FromStr` on Ed25519 types |
+| `pem` | Enables PEM and DER encoding/decoding on `ed25519::{PublicKey, PrivateKey}` |
+| `serde` | Enables `serde` `Serialize`/`Deserialize` implementations |
+
+
+## Usage
+
+Add `cyphergraphy` to `Cargo.toml` with the algorithms you need:
+
+```toml
+[dependencies]
+cyphergraphy = { version = "0.3", features = ["x25519", "ed25519", "sha2"] }
+```
+
+```rust
+use cypher::{ed25519, x25519, Digest, EcSign, EcSk, Ecdh, Sha256};
+
+// X25519 Diffie-Hellman key exchange
+let (alice_sk, alice_pk) = x25519::PrivateKey::generate_keypair();
+let (bob_sk, bob_pk) = x25519::PrivateKey::generate_keypair();
+assert_eq!(alice_sk.ecdh(&bob_pk).unwrap(), bob_sk.ecdh(&alice_pk).unwrap());
+
+// Ed25519 self-signed certificate creation and verification
+let (sk, _pk) = ed25519::PrivateKey::generate_keypair();
+let cert = sk.cert().unwrap();
+cert.verify().unwrap();
+
+// Unified digest calculation
+let hash = Sha256::digest(b"cyphernet");
+assert_eq!(hash.len(), 32);
+```
 
 
 ## Manifest
@@ -38,7 +108,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.65
+Compiler: 1.69
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:
@@ -61,5 +131,5 @@ API reference documentation for the library can be accessed at
 
 ## Licensing
 
-The libraries are distributed on the terms of Apache 2.0 opensource license.
-See [LICENCE](LICENSE) file for the license details.
+The libraries are distributed on the terms of the Apache 2.0 open source
+license. See [LICENSE](../LICENSE) file for the license details.

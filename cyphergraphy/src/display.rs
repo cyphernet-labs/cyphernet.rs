@@ -20,31 +20,40 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+//! Binary-to-text encodings and parameterized display formatting for cryptographic types.
+
 // TODO: Move to amplify crate
 
 use std::fmt::Display;
 
 use amplify::hex::ToHex;
 
+/// Binary-to-text encoding schemes supported when formatting keys, signatures, and certificates.
 #[derive(Clone, Eq, PartialEq, Debug)]
 #[non_exhaustive]
 pub enum Encoding {
+    /// Lowercase hexadecimal (Base16) encoding without prefix.
     Base16,
 
+    /// Unprefixed lowercase RFC 4648 Base32 encoding.
     #[cfg(feature = "multibase")]
     Base32,
 
+    /// Unprefixed Bitcoin Base58 alphabet encoding.
     #[cfg(feature = "multibase")]
     Base58,
 
+    /// Unprefixed standard Base64 encoding.
     #[cfg(feature = "multibase")]
     Base64,
 
+    /// Self-describing Multibase encoding with base prefix character.
     #[cfg(feature = "multibase")]
     Multibase(multibase::Base),
 }
 
 impl Encoding {
+    /// Encodes raw `data` bytes into a string using this [`Encoding`] scheme.
     pub fn encode(&self, data: &[u8]) -> String {
         #[cfg(feature = "multibase")]
         use multibase::{encode, Base};
@@ -79,12 +88,17 @@ impl Encoding {
     }
 }
 
+/// Trait for types that can be formatted into a [`Display`] representation parameterized by a
+/// format specification `F` (such as [`Encoding`] or [`crate::CertFormat`]).
 pub trait MultiDisplay<F> {
+    /// Concrete [`Display`] output type produced by formatting.
     type Display: Display;
 
+    /// Formats `self` using `F::default()`.
     fn display(&self) -> Self::Display
     where F: Default {
         self.display_fmt(&default!())
     }
+    /// Formats `self` according to the provided format configuration `f`.
     fn display_fmt(&self, f: &F) -> Self::Display;
 }

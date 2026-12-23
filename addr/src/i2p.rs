@@ -20,6 +20,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+//! I2P network destination addresses (`.i2p`, `.b32.i2p`, and `.i2p.alt`).
+
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
@@ -47,7 +49,7 @@ const EXT_B32_MIN_LEN_CHARS: usize = 56;
 ///
 /// The main purpose of this implementation is to reliably detect I2P addresses,
 /// and differentiate them from other types of addresses, such as Tor onion
-/// addresses or regular domain names. It is not inteded to be fully compliant
+/// addresses or regular domain names. It is not intended to be fully compliant
 /// with I2P. The following limitations are known:
 ///
 ///   1. Base64 names are not parsed/validated. In particular, this implementation does not check
@@ -66,21 +68,32 @@ const EXT_B32_MIN_LEN_CHARS: usize = 56;
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum I2pAddr {
+    /// Standard 52-character Base32 I2P destination address (`*.b32.i2p` or `*.b32.i2p.alt`).
     Base32 {
+        /// 32-byte SHA-256 digest of the I2P destination.
         digest: [u8; B32_LEN_BYTES],
+        /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
+    /// Extended Base32 I2P address (`*.b32.i2p` or `*.b32.i2p.alt` with >= 56 Base32 characters).
     ExtendedBase32 {
+        /// 3-byte header/checksum prefix of the extended Base32 address.
         checksum: [u8; EXT_B32_CHECKSUM_BYTES],
+        /// Remaining decoded bytes of the extended Base32 address payload.
         payload: Vec<u8>,
+        /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
+    /// Human-readable I2P address book name (`*.i2p` or `*.i2p.alt`).
     Name {
+        /// Host label preceding `.i2p` or `.i2p.alt`.
         name: String,
+        /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
 }
 
+/// Errors occurring when parsing an [`I2pAddr`] from a string.
 #[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[display(doc_comments)]

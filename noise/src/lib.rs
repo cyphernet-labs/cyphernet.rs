@@ -21,6 +21,80 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![warn(missing_docs)]
+
+//! Pure-Rust SANS-IO implementation of the [Noise Protocol Framework]
+//! parameterized over generic elliptic-curve and digest traits from
+//! `cyphergraphy` (`cypher`).
+//!
+//! Note that while the Cargo package is named `noise-framework`, the library
+//! crate name is `noise` (`use noise::*;`). It is also re-exported as
+//! `cyphernet::encrypt::noise` when the `noise-framework` (or `noise_*`)
+//! feature is enabled on the `cyphernet` crate.
+//!
+//! ## Supported primitives and patterns
+//!
+//! - **Interactive fundamental handshake patterns**: `NN`, `NK`, `NX`, `XN`, `XK`, `XX`, `KN`,
+//!   `KK`, `KX`, `IN`, `IK`, and `IX` constructed via [`HandshakePattern`], [`InitiatorPattern`],
+//!   and [`OneWayPattern`].
+//! - **AEAD cipher**: `ChaChaPoly` (`ChaCha20-Poly1305` per RFC 8439, maximum Noise message size of
+//!   65,535 bytes).
+//! - **Diffie-Hellman curves**: any [`cypher::Ecdh`] implementation whose curve is `"Curve25519"`
+//!   (`25519`), `"Secp256k1"` (`secp256k1`), or `"Edwards25519"`.
+//! - **Hash functions**: any [`cypher::Digest`] implementation with a 32-byte or 64-byte output
+//!   (such as `SHA256`).
+//!
+//! ## Feature flags
+//!
+//! - `x25519`: enables X25519 ECDH and key generation in `cyphergraphy`.
+//! - `secp256k1`: enables Secp256k1 support and key generation in `cyphergraphy`.
+//! - `sha2`: enables SHA-2 (`Sha256`) digest support in `cyphergraphy`.
+//! - `sha3`: enables SHA-3 digest feature in `cyphergraphy`.
+//! - `blake3`: enables BLAKE3 digest feature in `cyphergraphy`.
+//!
+//! ## Example
+//!
+//! ```
+//! use cypher::{x25519, Sha256};
+//! use noise::{HandshakePattern, Keyset, NoiseState};
+//!
+//! let mut initiator = NoiseState::<x25519::PrivateKey, Sha256>::initialize::<32>(
+//!     HandshakePattern::nn(),
+//!     true,
+//!     b"prologue",
+//!     Keyset::noise_nn(),
+//! );
+//! let mut responder = NoiseState::<x25519::PrivateKey, Sha256>::initialize::<32>(
+//!     HandshakePattern::nn(),
+//!     false,
+//!     b"prologue",
+//!     Keyset::noise_nn(),
+//! );
+//!
+//! let act1 = initiator.advance(&[]).unwrap();
+//! let act2 = responder.advance(&act1).unwrap();
+//! let done = initiator.advance(&act2).unwrap();
+//! assert!(done.is_empty());
+//! assert_eq!(initiator.get_handshake_hash(), responder.get_handshake_hash());
+//!
+//! if let (
+//!     NoiseState::Active {
+//!         sending_cipher: mut tx,
+//!         ..
+//!     },
+//!     NoiseState::Active {
+//!         receiving_cipher: mut rx,
+//!         ..
+//!     },
+//! ) = (initiator, responder)
+//! {
+//!     let ciphertext = tx.encrypt_with_ad(b"aad", b"hello cyphernet").unwrap();
+//!     let plaintext = rx.decrypt_with_ad(b"aad", &ciphertext).unwrap();
+//!     assert_eq!(plaintext, b"hello cyphernet");
+//! }
+//! ```
+//!
+//! [Noise Protocol Framework]: http://noiseprotocol.org/noise.html
 
 #[macro_use]
 extern crate amplify;
@@ -36,7 +110,11 @@ mod tests;
 pub use patterns::{HandshakePattern, InitiatorPattern, Keyset, OneWayPattern};
 pub use state::{CipherState, NoiseState};
 
+/// 32-byte symmetric AEAD cipher key.
 pub type SymmetricKey = [u8; 32];
+/// HKDF chaining key (`ck`) whose byte length matches the output size of digest `D`.
 pub type ChainingKey<D> = <D as cypher::Digest>::Output;
+/// Transcript handshake hash (`h`) whose byte length matches the output size of digest `D`.
 pub type HandshakeHash<D> = <D as cypher::Digest>::Output;
+/// 64-bit counter nonce (`n`) used by [`CipherState`]; `u64::MAX` is reserved for rekeying.
 pub type NoiseNonce = u64;

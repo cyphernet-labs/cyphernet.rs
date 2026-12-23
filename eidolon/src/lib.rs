@@ -21,6 +21,33 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![warn(missing_docs)]
+
+//! Eidolon: binary authentication protocol for network connections decoupled
+//! from the underlying transport encryption layer.
+//!
+//! Note that while the Cargo package is named `eidolon-auth`, the library crate
+//! name is `eidolon` (`use eidolon::*;`). It is also re-exported as
+//! `cyphernet::auth::eidolon` when the `eidolon` feature is enabled on the
+//! `cyphernet` crate.
+//!
+//! ## Protocol overview
+//!
+//! Traditional secure transport protocols (such as TLS, SSH, or interactive
+//! Noise patterns with static keys) entangle identity authentication with
+//! session encryption. Eidolon separates these layers: an encrypted transport
+//! channel can first be established with purely ephemeral keys (for instance
+//! `Noise_NN`), and peers subsequently authenticate over that channel by
+//! signing a session-unique binding `nonce` (such as the Noise handshake hash).
+//!
+//! Each authentication message has a fixed binary length of
+//! `S::Pk::COMPRESSED_LEN + 2 * S::COMPRESSED_LEN` bytes consisting of:
+//! 1. The sender's compressed identity public key (`S::Pk`).
+//! 2. The self-signature from the sender's [`Cert`] proving key ownership.
+//! 3. A signature over the session `nonce` binding the identity to the underlying channel.
+//!
+//! [`EidolonState`] drives this exchange as a SANS-IO state machine using
+//! [`EidolonState::next_read_len`] and [`EidolonState::advance`].
 
 #[macro_use]
 extern crate amplify;
@@ -29,6 +56,7 @@ use std::fmt::Debug;
 
 use cypher::{Cert, EcPk, EcSig, EcSign};
 
+/// Errors occurring while advancing the [`EidolonState`] authentication state machine.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum Error<Id: EcPk> {
@@ -48,26 +76,52 @@ pub enum Error<Id: EcPk> {
     Completed,
 }
 
+/// SANS-IO state machine for the Eidolon mutual peer authentication handshake.
 #[derive(Debug)]
 pub enum EidolonState<S: EcSig> {
+    /// Uninitialized state holding local credentials, an allowlist of remote peer IDs (empty
+    /// allows any valid peer), and whether this peer acts as the initiator (`true`) or responder
+    /// (`false`).
     Uninit(Cert<S>, Vec<S::Pk>, bool),
+    /// Initiator initialized with the session nonce and ready to transmit its credentials.
     Initiator(Cert<S>, Vec<S::Pk>, Vec<u8>),
+    /// Responder initialized with the session nonce and waiting to receive the initiator's
+    /// credentials.
     ResponderAwaits(Cert<S>, Vec<S::Pk>, Vec<u8>),
+    /// Initiator has sent its credentials and is waiting to receive and verify the responder's
+    /// credentials.
     CredentialsSent(Vec<S::Pk>, Vec<u8>),
+    /// Mutual authentication succeeded; stores the verified [`Cert`] of the remote peer.
     Complete(Cert<S>),
 }
 
 impl<S: EcSig> EidolonState<S> {
     const MESSAGE_LEN: usize = S::Pk::COMPRESSED_LEN + S::COMPRESSED_LEN * 2;
 
+    /// Constructs a new uninitialized [`EidolonState`] in the **initiator** role.
+    ///
+    /// If `allowed_ids` is non-empty, only remote peers whose public key is contained in
+    /// `allowed_ids` will be accepted; an empty vector accepts any peer with a valid certificate
+    /// and nonce signature.
     pub fn initiator(creds: Cert<S>, allowed_ids: Vec<S::Pk>) -> Self {
         Self::Uninit(creds, allowed_ids, true)
     }
 
+    /// Constructs a new uninitialized [`EidolonState`] in the **responder** role.
+    ///
+    /// If `allowed_ids` is non-empty, only remote peers whose public key is contained in
+    /// `allowed_ids` will be accepted; an empty vector accepts any peer with a valid certificate
+    /// and nonce signature.
     pub fn responder(creds: Cert<S>, allowed_ids: Vec<S::Pk>) -> Self {
         Self::Uninit(creds, allowed_ids, false)
     }
 
+    /// Initializes the authentication handshake with a channel-binding `nonce` (for example, the
+    /// handshake hash of the underlying encrypted session).
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::init`] has already been called on this state machine.
     pub fn init(&mut self, nonce: impl AsRef<[u8]>) {
         let nonce = nonce.as_ref().to_vec();
         *self = match self {
@@ -81,8 +135,24 @@ impl<S: EcSig> EidolonState<S> {
         };
     }
 
+    /// Returns `true` once [`Self::init`] has been called on this state machine.
     pub fn is_init(&self) -> bool { !matches!(self, Self::Uninit(..)) }
 
+    /// Advances the Eidolon state machine by processing `input` bytes read from the remote peer
+    /// (of length [`Self::next_read_len`]) and signing outgoing credentials with `signer`.
+    ///
+    /// Returns the outgoing credential frame to transmit to the remote peer, or an empty vector
+    /// when no further bytes need to be sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] if `input` has an invalid length, contains an invalid certificate or
+    /// nonce signature, belongs to an unauthorized peer ID, or if the handshake was already
+    /// [`Self::Complete`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before [`Self::init`].
     pub fn advance<P: EcSign>(
         &mut self,
         input: &[u8],
@@ -111,8 +181,11 @@ impl<S: EcSig> EidolonState<S> {
         }
     }
 
+    /// Returns `true` if authentication has finished and reached [`EidolonState::Complete`].
     pub fn is_complete(&self) -> bool { matches!(self, Self::Complete(_)) }
 
+    /// Returns the verified [`Cert`] of the remote peer once authentication is complete, or `None`
+    /// while the handshake is still in progress.
     pub fn remote_cert(&self) -> Option<&Cert<S>> {
         if let Self::Complete(cert) = self {
             Some(cert)
@@ -121,6 +194,8 @@ impl<S: EcSig> EidolonState<S> {
         }
     }
 
+    /// Returns the exact number of bytes that must be read from the transport stream and passed
+    /// to the next [`Self::advance`] call (`0` when this side must write first or has completed).
     pub fn next_read_len(&self) -> usize {
         match self {
             EidolonState::Uninit(_, _, _) => 0,

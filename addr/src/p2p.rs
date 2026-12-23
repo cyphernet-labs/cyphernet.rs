@@ -30,6 +30,7 @@ use cypher::EcPk;
 
 use crate::{Addr, AddrParseError, Host, NetAddr, PartialAddr, ToSocketAddr};
 
+/// Errors occurring when parsing a [`PeerAddr`] from its `<id>@<addr>` string representation.
 #[derive(Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum PeerAddrParseError<Id: Debug>
@@ -37,6 +38,7 @@ where
     Id: FromStr,
     <Id as FromStr>::Err: std::error::Error,
 {
+    /// invalid network address component of the peer address
     #[from]
     #[from(net::AddrParseError)]
     #[display(inner)]
@@ -50,13 +52,18 @@ where
     InvalidFormat,
 }
 
+/// Peer-to-peer network address pairing a remote node's public key `id` with its network `addr`
+/// (`<id>@<addr>`).
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 pub struct PeerAddr<Id: EcPk, A: Addr> {
+    /// Cryptographic public key identifying the remote peer.
     pub id: Id,
+    /// Transport network address of the remote peer.
     pub addr: A,
 }
 
 impl<Id: EcPk, A: Addr> PeerAddr<Id, A> {
+    /// Constructs a new [`PeerAddr`] from the peer public key `id` and network address `addr`.
     pub fn new(id: Id, addr: A) -> Self { Self { id, addr } }
 }
 
@@ -127,6 +134,7 @@ impl<Id: EcPk, A: Addr + Into<net::SocketAddr>> From<PeerAddr<Id, A>> for net::S
 }
 
 impl<Id: EcPk, A: Addr> PeerAddr<Id, A> {
+    /// Constructs a [`PeerAddr`] by converting `id` and `addr` via [`Into`].
     pub fn with(id: impl Into<Id>, addr: impl Into<A>) -> Self {
         PeerAddr {
             id: id.into(),

@@ -7,17 +7,18 @@
 
 [![crates.io](https://img.shields.io/crates/v/cypheraddr)](https://crates.io/crates/cypheraddr)
 [![Docs](https://docs.rs/cypheraddr/badge.svg)](https://docs.rs/cypheraddr)
-[![Apache-2 licensed](https://img.shields.io/crates/l/cypheraddr)](./LICENSE)
+[![Apache-2 licensed](https://img.shields.io/crates/l/cypheraddr)](../LICENSE)
 
-Rust library providing a set of address data types with minimal dependencies
-which allow simple use of.
-- Tor, Nym, I2P and other mix networks and SOCKS proxies;
-- P2P addresses with node public keys.
+Rust library providing strongly typed network address representations with
+minimal dependencies for:
+- Tor, I2P, Nym, and other mix networks and SOCKS proxies;
+- peer-to-peer endpoints authenticated with cryptographic node public keys.
 
-The crate may be used in a way that prevents using DNS names (outside mixnet 
-scope).
+Because DNS support is gated behind an explicit `dns` feature flag, applications
+can statically guarantee that clearnet DNS names are never resolved outside a
+mixnet or proxy context.
 
-The library is a part of [rust cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet).
+The library is part of the [Rust Cyphernet suite](https://github.com/Cyphernet-DAO/rust-cyphernet).
 
 
 ## Manifest
@@ -28,7 +29,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.65
+Compiler: 1.69
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:
@@ -42,25 +43,74 @@ Maintainers:
     SSH: iTDjRHSIaoL8dpHbQ0mv+y0IQqPufGl2hQwk4TbXFlw
 ```
 
+
 ## Overview
 
-Network addresses provided by the library include the following types:
-* `InetHost` - IP addr or DNS name
-* `HostName` - IP, DNS, Tor, I2P, Nym host name (no port or proxy information)
-* `NetAddr` - any type of host name + port information
-* `PartialAddr` - any type of host name + optional port, which defaults to 
-                  generic const if not provided
-* `PeerAddr` - any of the above addresses + node public key for authentication
-* `ProxiedHost` - host name + proxy (there are IP/DNS w/o proxy and with proxy)
-* `ProxiedAddr` - any of the above addresses + proxy (thus IP/DNS is always 
-                  proxied)
+### Address types
 
-The library tries to minimize number of dependencies. Most of its functionality
-is available via non-default features, like:
-- `mixnets`: supports for mixnet network addresses, including `tor`, `nym`,
-  `i2p` (may require additional crypto libraries for parsing public keys);
-- `serde`: encoding for addresses types;
-- `dns`: enable use of DNS names alongside IP addresses and mixnet names.
+- `InetHost` *(feature `dns`)* — IPv4/IPv6 address or DNS domain name resolvable
+  by the operating system.
+- `HostName` — IP, DNS, Tor (`.onion`), I2P (`.i2p` / `.b32.i2p` / `.i2p.alt`),
+  or Nym host name (without port or proxy information).
+- `NetAddr<H>` — any `Host` combined with a mandatory `u16` port.
+- `PartialAddr<H, DEFAULT_PORT>` — any `Host` combined with an optional port
+  that defaults to the const generic `DEFAULT_PORT`.
+- `PeerAddr<Id, A>` *(feature `p2p-ed25519` or `p2p-secp256k1`)* — any `Addr`
+  combined with a peer's cryptographic public key (`<id>@<addr>`).
+- `ProxiedHost<P>` — a host accessed either natively or through a proxy `P`.
+- `ProxiedAddr<A>` — a destination address `A` paired with an explicit proxy
+  address.
+
+### Core traits
+
+- `Host` — implemented for all host and address types; exposes
+  `requires_proxy(&self) -> bool`.
+- `Localhost` — constructs a localhost representation for a given host/address
+  type.
+- `Addr` — implemented for types carrying a TCP/UDP service `port(&self) -> u16`.
+- `ToSocketAddr` — converts an address reference into a `std::net::SocketAddr`
+  without cloning.
+
+
+## Feature flags
+
+By default `cypheraddr` depends only on `amplify`. Optional overlays, peer keys,
+and serialization are enabled via feature flags:
+
+| Feature | Description |
+| --- | --- |
+| `dns` | Enables `InetHost` and DNS variants in `HostName` and `ProxiedHost` |
+| `tor` | Enables Tor v3 `.onion` address parsing and validation (`tor::OnionAddrV3`) |
+| `i2p` | Enables I2P `.i2p`, `.b32.i2p`, and `.i2p.alt` addresses (`i2p::I2pAddr`) |
+| `nym` | Enables Nym mixnet addresses (`nym::NymAddr`) |
+| `p2p-ed25519` | Enables `PeerAddr` with Ed25519 public keys |
+| `p2p-secp256k1` | Enables `PeerAddr` with Secp256k1 public keys |
+| `serde` | Enables `serde` `Serialize`/`Deserialize` implementations |
+
+
+## Usage
+
+```toml
+[dependencies]
+cypheraddr = { version = "0.4", features = ["dns", "tor", "i2p"] }
+```
+
+```rust
+use std::str::FromStr;
+use cypheraddr::{Addr, Host, HostName, NetAddr, PartialAddr};
+
+// Parse a Tor v3 hidden service endpoint with a default port fallback
+let onion: PartialAddr<HostName, 9735> =
+    "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion"
+        .parse()
+        .unwrap();
+assert!(onion.requires_proxy());
+assert_eq!(onion.port(), 9735);
+
+// Convert into a full NetAddr
+let net_addr: NetAddr<HostName> = onion.into();
+assert_eq!(net_addr.port, 9735);
+```
 
 
 ## Documentation
@@ -71,5 +121,5 @@ API reference documentation for the library can be accessed at
 
 ## Licensing
 
-The libraries are distributed on the terms of Apache 2.0 opensource license.
-See [LICENCE](LICENSE) file for the license details.
+The libraries are distributed on the terms of the Apache 2.0 open source
+license. See [LICENSE](../LICENSE) file for the license details.

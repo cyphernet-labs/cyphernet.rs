@@ -85,6 +85,7 @@ impl EcSk for ec25519::SecretKey {
 // ============================================================================
 // Key newtypes
 
+/// Edwards25519 public key used for Ed25519 EdDSA signature verification.
 #[derive(Wrapper, Copy, Clone, PartialEq, Eq, Hash, Debug, From)]
 #[wrapper(Deref)]
 #[cfg_attr(
@@ -127,6 +128,7 @@ impl MultiDisplay<Encoding> for PublicKey {
     fn display_fmt(&self, f: &Encoding) -> Self::Display { self.0.display_fmt(f) }
 }
 
+/// Edwards25519 secret key used for Ed25519 EdDSA signing.
 #[derive(Wrapper, Clone, PartialEq, Eq, Hash, Debug, From)]
 #[wrapper(Deref)]
 pub struct PrivateKey(#[from] ec25519::SecretKey);
@@ -315,26 +317,32 @@ mod pem_der {
     use super::*;
 
     impl PublicKey {
+        /// Parses an Ed25519 [`PublicKey`] from a PEM-encoded string.
         pub fn from_pem(pem: &str) -> Result<Self, ec25519::Error> {
             ec25519::PublicKey::from_pem(pem).map(Self)
         }
 
+        /// Parses an Ed25519 [`PublicKey`] from DER-encoded bytes.
         pub fn from_der(der: &[u8]) -> Result<Self, ec25519::Error> {
             ec25519::PublicKey::from_der(der).map(Self::from)
         }
 
+        /// Encodes this Ed25519 [`PublicKey`] as a PEM string.
         pub fn to_pem(&self) -> String { self.0.to_pem() }
     }
 
     impl PrivateKey {
+        /// Parses an Ed25519 [`PrivateKey`] from a PEM-encoded string.
         pub fn from_pem(pem: &str) -> Result<Self, ec25519::Error> {
             ec25519::SecretKey::from_pem(pem).map(Self::from)
         }
 
+        /// Parses an Ed25519 [`PrivateKey`] from DER-encoded bytes.
         pub fn from_der(der: &[u8]) -> Result<Self, ec25519::Error> {
             ec25519::SecretKey::from_der(der).map(Self::from)
         }
 
+        /// Encodes this Ed25519 [`PrivateKey`] as a PEM string.
         pub fn to_pem(&self) -> String { self.0.to_pem() }
     }
 }

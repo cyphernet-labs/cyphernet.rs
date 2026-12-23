@@ -22,14 +22,21 @@
 
 use std::fmt::Debug;
 
+/// Unified trait for cryptographic hash (digest) functions.
 pub trait Digest: Clone + Sized {
+    /// Canonical protocol name of the digest algorithm (e.g. `"SHA256"`).
     const DIGEST_NAME: &'static str;
+    /// Length of the digest output in bytes.
     const OUTPUT_LEN: usize;
+    /// Internal compression block size of the hash algorithm in bytes.
     const BLOCK_LEN: usize;
 
+    /// Fixed-size byte array or wrapper representing a finalized hash value.
     type Output: Copy + Eq + Sized + Send + AsRef<[u8]> + for<'a> TryFrom<&'a [u8]> + Debug;
 
+    /// Constructs a new digest engine in its initial state.
     fn new() -> Self;
+    /// Constructs a digest instance pre-populated from a slice of length [`Self::OUTPUT_LEN`].
     fn with_output_slice(slice: &[u8]) -> Option<Self> {
         if slice.len() != Self::OUTPUT_LEN {
             return None;
@@ -39,7 +46,9 @@ pub trait Digest: Clone + Sized {
         todo!()
     }
 
+    /// Computes the digest of a single byte sequence `data` in one shot.
     fn digest(data: impl AsRef<[u8]>) -> Self::Output { Self::digest_concat([data]) }
+    /// Computes the digest over the concatenation of an iterator of byte slices.
     fn digest_concat(data: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Self::Output {
         let mut engine = Self::new();
         for item in data {
@@ -47,19 +56,28 @@ pub trait Digest: Clone + Sized {
         }
         engine.finalize()
     }
+    /// Feeds additional `data` bytes into the running digest state.
     fn input(&mut self, data: impl AsRef<[u8]>);
+    /// Consumes the digest engine and returns the finalized digest output.
     fn finalize(self) -> Self::Output;
 }
 
+/// Marker trait for cryptographic digests producing a 32-byte (256-bit) output.
 pub trait Digest32: Digest<Output = [u8; 32]> {}
+/// Marker trait for cryptographic digests producing a 64-byte (512-bit) output.
 pub trait Digest64: Digest<Output = [u8; 64]> {}
 
+/// Trait for keyed cryptographic hash functions (such as keyed BLAKE3 or SIPHASH).
 pub trait KeyedDigest: Digest {
+    /// Key type accepted by this keyed digest.
     type Key;
+    /// Initializes a new keyed digest instance with `key`.
     fn with_key(key: Self::Key) -> Self;
 }
 
+/// Trait for HMAC-based message authentication digests parameterized over an inner [`Digest`].
 pub trait HmacDigest<D: Digest>: Digest {
+    /// Initializes a new HMAC engine keyed with arbitrary-length `key` bytes.
     fn with_key(key: impl AsRef<[u8]>) -> Self;
 }
 
@@ -91,6 +109,7 @@ mod sha2 {
 #[cfg(feature = "sha2")]
 pub use ::sha2::Sha256;
 
+/// Generic RFC 2104 HMAC engine constructed over any [`Digest`] implementation `D`.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub struct Hmac<D: Digest> {
     iengine: D,
@@ -98,6 +117,9 @@ pub struct Hmac<D: Digest> {
 }
 
 impl<D: Digest> Hmac<D> {
+    /// Initializes a new [`Hmac`] instance keyed with `key` according to RFC 2104.
+    ///
+    /// Keys longer than `D::BLOCK_LEN` are first hashed using `D::digest`.
     pub fn keyed(key: impl AsRef<[u8]>) -> Self {
         let mut ipad = [0x36u8; 128];
         let mut opad = [0x5cu8; 128];
