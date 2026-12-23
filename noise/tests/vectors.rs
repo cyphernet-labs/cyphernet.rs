@@ -20,8 +20,9 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-//! Official CACophony standard test vectors across all 12 interactive Noise handshake patterns and
-//! all 4 standard Noise hash functions (`SHA256`, `SHA512`, `BLAKE2s`, `BLAKE2b`).
+//! Cacophony vectors for the 12 fundamental interactive patterns in Noise revision 34 §7.5,
+//! using X25519, ChaChaPoly and all four standard hashes. The inputs, handshake hashes and six
+//! messages per suite match `tests/vectors/cacophony.txt` distributed with `snow` 0.9.7.
 
 use std::cell::Cell;
 
@@ -334,11 +335,12 @@ fn verify_cacophony_vector<D: Digest, const HASHLEN: usize>(
 #[test]
 fn official_cacophony_vectors_match_byte_for_byte() {
     let payloads: [Vec<u8>; 6] = PAYLOADS_HEX.map(|h| Vec::<u8>::from_hex(h).unwrap());
-    let mut count = 0usize;
+    let mut suites = std::collections::BTreeSet::new();
 
     for line in CACOPHONY_VECTORS.lines() {
         let mut fields = line.split_whitespace();
         let protocol_name = fields.next().unwrap();
+        assert!(suites.insert(protocol_name), "duplicate vector for {protocol_name}");
         let expected_hash = Vec::<u8>::from_hex(fields.next().unwrap()).unwrap();
         let expected_cts: [Vec<u8>; 6] =
             core::array::from_fn(|_| Vec::<u8>::from_hex(fields.next().unwrap()).unwrap());
@@ -382,8 +384,7 @@ fn official_cacophony_vectors_match_byte_for_byte() {
             ),
             other => panic!("unexpected hash {other}"),
         }
-        count += 1;
     }
 
-    assert_eq!(count, 48);
+    assert_eq!(suites.len(), 48);
 }

@@ -161,11 +161,13 @@ impl FromStr for OnionAddrV3 {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let stripped =
             s.strip_suffix(".onion").ok_or_else(|| OnionAddrParseError::NoSuffix(s.to_owned()))?;
-        let data: Vec<u8> = base32::decode(ALPHABET, stripped)
-            .ok_or_else(|| OnionAddrParseError::InvalidBase32(s.to_owned()))?;
-        if data.len() != ONION_V3_RAW_LEN {
+        // The 35-byte v3 input fills exactly 56 Base32 symbols, with no padding.
+        if stripped.len() != ONION_V3_RAW_LEN * 8 / 5 {
             return Err(OnionAddrParseError::InvalidLen(s.to_owned()));
         }
+        let data = base32::decode(ALPHABET, stripped)
+            .filter(|data| data.len() == ONION_V3_RAW_LEN && !stripped.contains('='))
+            .ok_or_else(|| OnionAddrParseError::InvalidBase32(s.to_owned()))?;
         let ver = data[ONION_V3_RAW_LEN - 1];
         if ver != 3 {
             return Err(OnionAddrParseError::VersionMismatch(s.to_owned(), ver));
@@ -207,20 +209,125 @@ impl TryFrom<String> for OnionAddrV3 {
 
 #[cfg(test)]
 mod test {
+    use amplify::hex::ToHex;
+
     use super::*;
+
+    const ONION: &str = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion";
+
+    #[test]
+    fn tor_spec_onionaddress_examples() {
+        // All three examples from the Tor rendezvous specification, [ONIONADDRESS].
+        // https://spec.torproject.org/rend-spec/encoding-onion-addresses.html
+        for (name, key, checksum) in [
+            (
+                "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion",
+                "79bcc625184b05194975c28b66b66b0469f7f6556fb1ac3189a79b40dda32f1f",
+                0x4721,
+            ),
+            (
+                "sp3k262uwy4r2k3ycr5awluarykdpag6a7y33jxop4cs2lu5uz5sseqd.onion",
+                "93f6ad7b54b6391d2b78147a0b2e808e143780de07f1bda6ee7f052d2e9da67b",
+                0x1229,
+            ),
+            (
+                "xa4r2iadxm55fbnqgwwi5mymqdcofiu3w6rpbtqn7b2dyn7mgwj64jyd.onion",
+                "b8391d2003bb3bd285b035ac8eb30c80c4e2a29bb7a2f0ce0df8743c37ec3593",
+                0x27ee,
+            ),
+        ] {
+            let addr = name.parse::<OnionAddrV3>().unwrap();
+            assert_eq!(addr.into_public_key().as_slice().to_hex(), key);
+            assert_eq!(addr.checksum(), checksum);
+            assert_eq!(addr.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn v3_requires_exactly_56_base32_characters() {
+        let extra = ONION.replace(".onion", "a.onion");
+        assert!(matches!(extra.parse::<OnionAddrV3>(), Err(OnionAddrParseError::InvalidLen(_))));
+        for padded in [ONION.replacen('a', "=", 1), ONION.replace("d.onion", "=.onion")] {
+            assert!(matches!(
+                padded.parse::<OnionAddrV3>(),
+                Err(OnionAddrParseError::InvalidBase32(_))
+            ));
+        }
+    }
 
     #[test]
     fn display_from_str() {
-        let onion_str = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion";
-        let onion = OnionAddrV3::from_str(onion_str).unwrap();
-        assert_eq!(onion_str, onion.to_string());
+        let onion = OnionAddrV3::try_from(ONION.to_owned()).unwrap();
+        let uppercase = format!("{onion:#}");
+        assert_eq!(uppercase, format!("{}.onion", ONION.trim_end_matches(".onion").to_uppercase()));
+        assert_eq!(uppercase.parse::<OnionAddrV3>().unwrap(), onion);
+        assert_eq!(String::from(onion), ONION);
     }
 
     #[test]
     fn binary_code() {
-        let onion =
-            OnionAddrV3::from_str("vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion")
-                .unwrap();
-        assert_eq!(onion, OnionAddrV3::from_raw_bytes(onion.into_raw_bytes()).unwrap());
+        let onion = ONION.parse::<OnionAddrV3>().unwrap();
+        let key = onion.into_public_key();
+        assert_eq!(key, PublicKey::from(onion));
+        assert_eq!(
+            key.as_slice().to_hex(),
+            "adadec040be047f9658668b11a504f3155001f231a37f54c4476c07fb4cc139e"
+        );
+        assert_eq!(OnionAddrV3::from(key), onion);
+        assert_eq!(onion.checksum(), 0xe3d7);
+        let raw = onion.into_raw_bytes();
+        assert_eq!(&raw[..32], key.as_slice());
+        assert_eq!(&raw[32..], &[0xd7, 0xe3, 3]);
+        assert_eq!(OnionAddrV3::from_raw_bytes(raw), Ok(onion));
+    }
+
+    #[test]
+    fn text_errors_retain_the_input() {
+        use OnionAddrParseError::*;
+
+        for (input, error) in
+            [("abc", NoSuffix("abc".to_owned())), ("abc.onion", InvalidLen("abc.onion".to_owned()))]
+        {
+            assert_eq!(input.parse::<OnionAddrV3>(), Err(error));
+        }
+        let invalid = ONION.replacen('a', "0", 1);
+        assert_eq!(invalid.parse::<OnionAddrV3>(), Err(InvalidBase32(invalid)));
+    }
+
+    #[test]
+    fn binary_and_text_decoders_check_version_and_checksum() {
+        let onion = ONION.parse::<OnionAddrV3>().unwrap();
+        let mut raw = onion.into_raw_bytes();
+        raw[34] = 2;
+        assert_eq!(
+            OnionAddrV3::from_raw_bytes(raw),
+            Err(OnionAddrDecodeError::UnsupportedVersion(2))
+        );
+        let name = format!("{}.onion", base32::encode(ALPHABET, &raw));
+        assert_eq!(name.parse::<OnionAddrV3>(), Err(OnionAddrParseError::VersionMismatch(name, 2)));
+
+        raw[34] = 3;
+        raw[32] ^= 1;
+        assert_eq!(OnionAddrV3::from_raw_bytes(raw), Err(OnionAddrDecodeError::InvalidChecksum));
+        let name = format!("{}.onion", base32::encode(ALPHABET, &raw));
+        assert_eq!(
+            name.parse::<OnionAddrV3>(),
+            Err(OnionAddrParseError::InvalidChecksum {
+                expected: onion.checksum(),
+                found: onion.checksum() ^ 1,
+                addr: name,
+            })
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_validates_onion_strings() {
+        use serde::de::value::{Error, StrDeserializer};
+        use serde::Deserialize;
+
+        let decode = |s| OnionAddrV3::deserialize(StrDeserializer::<Error>::new(s));
+        assert_eq!(decode(ONION).unwrap(), ONION.parse().unwrap());
+        assert!(decode("abc.onion").is_err());
     }
 }

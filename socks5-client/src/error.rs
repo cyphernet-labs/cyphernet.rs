@@ -94,3 +94,46 @@ impl From<u8> for ServerError {
         ServerError::Unknown
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn server_error_codes_and_display() {
+        // RFC 1928 section 6 and Tor's extended onion service error codes (0xf0–0xf7).
+        // https://spec.torproject.org/socks-extensions.html#extended-error-codes
+        let known = [
+            (0x01u8, ServerError::GeneralFailure, "general SOCKS server failure"),
+            (0x02, ServerError::NotAllowed, "connection not allowed by ruleset"),
+            (0x03, ServerError::NetworkUnreachable, "network unreachable"),
+            (0x04, ServerError::HostUnreachable, "host unreachable"),
+            (0x05, ServerError::ConnectionRefused, "connection refused"),
+            (0x06, ServerError::TtlExpired, "TTL expired"),
+            (0x07, ServerError::CommandNotSupported, "command not supported"),
+            (0x08, ServerError::AddressNotSupported, "address kind not supported"),
+            (0xF0, ServerError::HsDescNotFound, "onion service descriptor can not be found"),
+            (0xF1, ServerError::HsDescInvalid, "onion service descriptor is invalid"),
+            (0xF2, ServerError::HsIntroFailed, "onion service introduction failed"),
+            (0xF3, ServerError::HsRendFailed, "onion service rendezvous failed"),
+            (0xF4, ServerError::HsMissingClientAuth, "onion service missing client authorization"),
+            (0xF5, ServerError::HsWrongClientAuth, "onion service wrong client authorization"),
+            (0xF6, ServerError::HsBadAddress, "onion service address is invalid"),
+            (0xF7, ServerError::HsIntroTimeout, "onion service introduction timed out"),
+        ];
+
+        for (code, expected, msg) in known {
+            let parsed = ServerError::from(code);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed as u8, code);
+            assert_eq!(parsed.to_string(), msg);
+        }
+
+        for unknown_code in [0x00u8, 0x09, 0x7F, 0xEF, 0xF8, 0xFE, 0xFF] {
+            let parsed = ServerError::from(unknown_code);
+            assert_eq!(parsed, ServerError::Unknown);
+            assert_eq!(parsed as u8, 0xFF);
+        }
+        assert_eq!(ServerError::Unknown.to_string(), "unknown error type");
+    }
+}

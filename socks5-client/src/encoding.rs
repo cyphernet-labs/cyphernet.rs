@@ -41,7 +41,7 @@ pub enum EncodingError {
     /// used address type is not supported
     AddrNotSupported,
 
-    /// the provided domain name has length {0} exceeding max length of 256 bytes
+    /// the provided domain name has length {0} exceeding max length of 255 bytes
     DomainNameTooLong(usize),
 
     #[from]
@@ -224,5 +224,166 @@ impl Encoding for NetAddr<HostName> {
     fn encode(&self, writer: &mut impl Write) -> Result<(), EncodingError> {
         self.host.encode(writer)?;
         self.port.encode(writer).map_err(EncodingError::from)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn roundtrip<T: Encoding + PartialEq + std::fmt::Debug>(val: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        val.encode(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = T::decode(&mut cursor).unwrap();
+        assert_eq!(&decoded, val);
+        assert_eq!(cursor.position() as usize, buf.len());
+        buf
+    }
+
+    #[test]
+    fn primitive_and_socket_addr_encoding_roundtrips() {
+        assert_eq!(roundtrip(&0xABu8), vec![0xAB]);
+        assert_eq!(roundtrip(&0x1234u16), vec![0x12, 0x34]);
+        assert_eq!(roundtrip(&0x0102_0304u32), vec![0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(roundtrip(&0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128), vec![
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10
+        ]);
+
+        let v4 = Ipv4Addr::new(192, 168, 1, 42);
+        assert_eq!(roundtrip(&v4), vec![192, 168, 1, 42]);
+
+        let v6 = Ipv6Addr::LOCALHOST;
+        let mut expected_v6 = vec![0u8; 15];
+        expected_v6.push(1);
+        assert_eq!(roundtrip(&v6), expected_v6);
+
+        let sock4 = SocketAddrV4::new(v4, 9050);
+        assert_eq!(roundtrip(&sock4), vec![192, 168, 1, 42, 0x23, 0x5A]);
+
+        let sock6 = SocketAddrV6::new(v6, 8080, 0, 0);
+        let mut expected_sock6 = expected_v6.clone();
+        expected_sock6.extend_from_slice(&[0x1F, 0x90]);
+        assert_eq!(roundtrip(&sock6), expected_sock6);
+
+        // HostName and NetAddr<HostName> for IPv4 and IPv6.
+        let net4 = NetAddr::new(HostName::Ip(IpAddr::V4(v4)), 443);
+        assert_eq!(roundtrip(&net4), vec![IPV4, 192, 168, 1, 42, 0x01, 0xBB]);
+
+        let net6 = NetAddr::new(HostName::Ip(IpAddr::V6(v6)), 80);
+        let mut expected_net6 = vec![IPV6];
+        expected_net6.extend_from_slice(&expected_v6);
+        expected_net6.extend_from_slice(&[0x00, 0x50]);
+        assert_eq!(roundtrip(&net6), expected_net6);
+    }
+
+    #[test]
+    fn encoding_error_cases_and_display() {
+        // Truncated reads fail with EncodingError::Io.
+        assert!(matches!(u8::decode(&mut Cursor::new(&[])), Err(EncodingError::Io(_))));
+        assert!(matches!(u16::decode(&mut Cursor::new(&[1])), Err(EncodingError::Io(_))));
+        assert!(matches!(u32::decode(&mut Cursor::new(&[1, 2, 3])), Err(EncodingError::Io(_))));
+        assert!(matches!(u128::decode(&mut Cursor::new(&[0u8; 15])), Err(EncodingError::Io(_))));
+
+        // Failing writer propagates EncodingError::Io.
+        let mut tiny_buf = [0u8; 1];
+        let mut limited = &mut tiny_buf[..];
+        assert!(matches!(0x1234u16.encode(&mut limited), Err(EncodingError::Io(_))));
+
+        // Unknown ATYP code.
+        let err = HostName::decode(&mut Cursor::new(&[0x99])).unwrap_err();
+        assert!(matches!(err, EncodingError::UnknownHostCode(0x99)));
+        assert!(err.to_string().contains("not supported version") || !err.to_string().is_empty());
+
+        // Invalid UTF-8 in domain name.
+        let invalid_utf8 = [DOMAIN, 2, 0xFF, 0xFE];
+        let err = HostName::decode(&mut Cursor::new(&invalid_utf8)).unwrap_err();
+        assert!(matches!(err, EncodingError::InvalidDomainName(_)));
+        assert!(!err.to_string().is_empty());
+
+        // Truncated domain payload.
+        assert!(matches!(
+            HostName::decode(&mut Cursor::new(&[DOMAIN, 5, b'a', b'b'])),
+            Err(EncodingError::Io(_))
+        ));
+
+        // Exercise remaining EncodingError display variants.
+        assert!(!EncodingError::AddrNotSupported.to_string().is_empty());
+        assert!(!EncodingError::DomainNameTooLong(300).to_string().is_empty());
+        assert!(!EncodingError::InvalidVersion(4).to_string().is_empty());
+        assert!(!EncodingError::InvalidReserveByte.to_string().is_empty());
+        assert!(!EncodingError::InvalidAddress(AddrParseError::UnknownAddressFormat)
+            .to_string()
+            .is_empty());
+    }
+
+    #[cfg(not(feature = "dns"))]
+    #[test]
+    fn domain_decode_rejected_when_dns_disabled() {
+        let mut wire = vec![DOMAIN, b"example.org".len() as u8];
+        wire.extend_from_slice(b"example.org");
+        let err = HostName::decode(&mut Cursor::new(&wire)).unwrap_err();
+        assert!(matches!(err, EncodingError::InvalidAddress(AddrParseError::UnknownAddressFormat)));
+    }
+
+    #[cfg(not(any(feature = "tor", feature = "dns")))]
+    #[test]
+    fn unsupported_onion_address_writes_no_bytes() {
+        // A downstream crate can enable cypheraddr/tor without enabling socks5-client/tor.
+        // In that configuration parsing succeeds, but the encoder must reject the address.
+        let name = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+        let mut output = Vec::new();
+        let result = HostName::from_str(name)
+            .map_err(EncodingError::from)
+            .and_then(|host| host.encode(&mut output));
+        assert!(matches!(
+            result,
+            Err(EncodingError::InvalidAddress(AddrParseError::UnknownAddressFormat)
+                | EncodingError::AddrNotSupported)
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn dns_domain_encoding_and_max_length_limit() {
+        let addr = NetAddr::new(HostName::Dns(s!("cyphernet.io")), 9735);
+        let mut expected = vec![DOMAIN, 12];
+        expected.extend_from_slice(b"cyphernet.io");
+        expected.extend_from_slice(&9735u16.to_be_bytes());
+        assert_eq!(roundtrip(&addr), expected);
+
+        let too_long = HostName::Dns("a".repeat(256));
+        let mut out = Vec::new();
+        assert!(matches!(too_long.encode(&mut out), Err(EncodingError::DomainNameTooLong(256))));
+    }
+
+    #[cfg(feature = "tor")]
+    #[test]
+    fn tor_onion_encoding_roundtrip_and_invalid_onion_decode() {
+        let addr: NetAddr<HostName> =
+            "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:9735".parse().unwrap();
+        let bytes = roundtrip(&addr);
+        assert_eq!(bytes[0], DOMAIN);
+        assert_eq!(bytes[1], 62);
+
+        let mut bad = vec![DOMAIN, b"invalid.onion".len() as u8];
+        bad.extend_from_slice(b"invalid.onion");
+        assert!(matches!(
+            HostName::decode(&mut Cursor::new(&bad)),
+            Err(EncodingError::InvalidAddress(AddrParseError::Tor(_)))
+        ));
+    }
+
+    #[cfg(feature = "i2p")]
+    #[test]
+    fn i2p_address_encoding_roundtrip() {
+        let addr: NetAddr<HostName> =
+            "udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p:4444".parse().unwrap();
+        let bytes = roundtrip(&addr);
+        assert_eq!(bytes[0], DOMAIN);
     }
 }

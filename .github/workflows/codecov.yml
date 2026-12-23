@@ -9,38 +9,32 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   codecov:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-      - name: Install latest nightly
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
-          override: true
-      - name: Build & test
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --workspace --all-features --no-fail-fast
-        env:
-          CARGO_INCREMENTAL: '0'
-          RUSTFLAGS: '-Zprofile -Ccodegen-units=1 -Cinline-threshold=0 -Clink-dead-code -Coverflow-checks=off'
-          RUSTDOCFLAGS: '-Zprofile -Ccodegen-units=1 -Cinline-threshold=0 -Clink-dead-code -Coverflow-checks=off'
-      - id: coverage
-        name: Generate coverage
-        uses: actions-rs/grcov@0.2-proto
-        with:
-          args: >
-            -t lcov
-            --llvm
-            --ignore-not-existing
-            --ignore "/*"
-            -o ./target/lcov.info
-            ./target/debug/
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run the RFC 7748 million-iteration vector
+        run: cargo test --locked --release -p cyphergraphy --features x25519 rfc7748_million_iterations
+      - name: Collect workspace coverage
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --locked --no-report
+          cargo llvm-cov --workspace --locked --all-features --no-report
+          cargo llvm-cov -p cyphergraphy --locked --features ed25519,serde --no-report
+          cargo llvm-cov -p socks5-client --locked --features cypheraddr/tor --no-report
+          cargo llvm-cov report --workspace --lcov --output-path target/lcov.info
+          test -s target/lcov.info
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v1
+        uses: codecov/codecov-action@v5
         with:
-          file: ${{ steps.coverage.outputs.report }}
-          directory: ./coverage/reports/
+          files: ./target/lcov.info
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}

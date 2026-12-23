@@ -182,6 +182,38 @@ Such projects can be distinguished by the absence of `SECURITY.md`. In such
 cases there are no special handling of security issues; please simply open
 an issue on GitHub.
 
+Testing
+-------
+
+Run the default and all-feature suites from the workspace root. The release
+run includes the million-iteration X25519 vector from RFC 7748 §5.2, which
+debug builds skip.
+
+```console
+cargo test --workspace --locked
+cargo test --workspace --locked --all-features
+cargo test --workspace --locked --all-features --release
+```
+
+The tests use local fixtures and require no live peers or proxies.
+
+| Tests | Reference data |
+| --- | --- |
+| [Ed25519](cyphergraphy/tests/ed25519.rs) and [X25519](cyphergraphy/src/x25519.rs) | RFC 8032 §7.1, RFC 8410 §10, W3C Data Integrity EdDSA v1.0 Appendix B.1 and RFC 7748 §§5.2, 6.1 |
+| [Digests](cyphergraphy/src/digest.rs) and [encodings](cyphergraphy/src/display.rs) | Byte-aligned SHA-256 cases from RFC 6234, RFC 4231, RFC 4648 §10 and Multibase examples |
+| [Noise](noise/tests/vectors.rs) | Noise revision 34 and 48 Cacophony suites from `snow` 0.9.7, each with a handshake hash and six messages |
+| [Noise key derivation](noise/src/hkdf.rs) and [cipher](noise/src/cipher.rs) | RFC 4231, RFC 5869 Appendix A (Extract for A.1–2 and empty-info expansion for A.3), RFC 8439 Appendix A.5 |
+| [Hosts](addr/tests/addresses.rs), [Tor](addr/src/tor.rs) and [I2P](addr/src/i2p.rs) | RFC 5952, Tor `[ONIONADDRESS]` examples and I2P Naming Service Base32 formats |
+| [SOCKS5](socks5-client/src/lib.rs) and [error codes](socks5-client/src/error.rs) | Frames constructed from RFC 1928 §§3–6 and Tor SOCKS extensions |
+| [Eidolon integration](tests/cyphernet.rs) | Local credential fixture signed independently using the RFC 8410 example key, plus channel binding to a Noise handshake |
+
+For line coverage, install the stable `llvm-tools-preview` component and
+[`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov). Run the
+collection commands in the [coverage workflow](.github/workflows/codecov.yml),
+then run `cargo llvm-cov report --workspace --html` and open
+`target/llvm-cov/html/index.html`. Include `--workspace` when generating
+reports because the root crate re-exports the implementations in the members.
+
 Going further
 -------------
 You may be interested in Jon Atack guide on

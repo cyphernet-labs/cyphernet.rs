@@ -416,3 +416,235 @@ mod ec22519_err_convert {
 impl From<multibase::Error> for EcSerError {
     fn from(err: multibase::Error) -> Self { EcSerError::DataEncoding(err.to_string()) }
 }
+
+#[cfg(test)]
+mod test {
+    use amplify::Bytes32;
+
+    use super::*;
+
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    struct MockPk(u8);
+
+    impl MultiDisplay<Encoding> for MockPk {
+        type Display = String;
+        fn display_fmt(&self, f: &Encoding) -> Self::Display { f.encode(&[self.0]) }
+    }
+
+    impl EcPk for MockPk {
+        const COMPRESSED_LEN: usize = 32;
+        const CURVE_NAME: &'static str = "MockCurve";
+        type Compressed = Bytes32;
+
+        fn base_point() -> Self { Self(1) }
+
+        fn to_pk_compressed(&self) -> Self::Compressed {
+            let mut b = [0u8; 32];
+            b[0] = self.0;
+            Bytes32::from_byte_array(b)
+        }
+
+        fn from_pk_compressed(pk: Self::Compressed) -> Result<Self, EcPkInvalid> {
+            let arr = pk.to_byte_array();
+            if arr[0] == 0 {
+                Err(EcPkInvalid {})
+            } else {
+                Ok(Self(arr[0]))
+            }
+        }
+
+        fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
+            if slice.len() != Self::COMPRESSED_LEN {
+                return Err(EcPkInvalid {});
+            }
+            let mut b = [0u8; 32];
+            b.copy_from_slice(slice);
+            Self::from_pk_compressed(Bytes32::from_byte_array(b))
+        }
+    }
+
+    #[derive(Clone, Eq, PartialEq, Debug)]
+    struct MockSk(u8);
+
+    impl EcSk for MockSk {
+        type Pk = MockPk;
+
+        fn generate_keypair() -> (Self, Self::Pk) { (Self(7), MockPk(7)) }
+
+        fn to_pk(&self) -> Result<Self::Pk, EcSkInvalid> {
+            if self.0 == 0 {
+                Err(EcSkInvalid {})
+            } else {
+                Ok(MockPk(self.0))
+            }
+        }
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    struct MockSig([u8; 2]);
+
+    impl AsRef<[u8]> for MockSig {
+        fn as_ref(&self) -> &[u8] { &self.0 }
+    }
+
+    impl MultiDisplay<Encoding> for MockSig {
+        type Display = String;
+        fn display_fmt(&self, f: &Encoding) -> Self::Display { f.encode(&self.0) }
+    }
+
+    impl EcSig for MockSig {
+        const COMPRESSED_LEN: usize = 2;
+        type Pk = MockPk;
+        type Compressed = [u8; 2];
+
+        fn to_sig_compressed(&self) -> Self::Compressed { self.0 }
+
+        fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid> {
+            if sig == [0, 0] {
+                Err(EcSigInvalid {})
+            } else {
+                Ok(Self(sig))
+            }
+        }
+
+        fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid> {
+            let arr: [u8; 2] = slice.try_into().map_err(|_| EcSigInvalid {})?;
+            Self::from_sig_compressed(arr)
+        }
+
+        fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError> {
+            let checksum = msg.as_ref().iter().fold(0u8, |acc, b| acc.wrapping_add(*b));
+            if self.0 == [pk.0, checksum] {
+                Ok(())
+            } else {
+                Err(EcVerifyError::SignatureMismatch)
+            }
+        }
+    }
+
+    impl EcSign for MockSk {
+        type Sig = MockSig;
+
+        fn sign(&self, msg: impl AsRef<[u8]>) -> Self::Sig {
+            let checksum = msg.as_ref().iter().fold(0u8, |acc, b| acc.wrapping_add(*b));
+            MockSig([self.0, checksum])
+        }
+    }
+
+    #[test]
+    fn cert_lifecycle_format_and_error_types() {
+        let (sk, pk) = MockSk::generate_keypair();
+        let cert = sk.cert().unwrap();
+        assert_eq!(cert.pk, pk);
+        assert_eq!(cert.verify(), Ok(()));
+
+        let fmt = CertFormat::new(":", Encoding::Base16);
+        assert_eq!(fmt.clone(), CertFormat {
+            enc: Encoding::Base16,
+            sep: ":",
+        });
+        assert_eq!(cert.display_fmt(&fmt), "07:0707");
+
+        let tampered = Cert {
+            pk: MockPk(9),
+            sig: cert.sig,
+        };
+        assert_eq!(tampered.verify(), Err(EcVerifyError::SignatureMismatch));
+
+        // Invalid secret key fails cert creation via `to_pk()?`.
+        assert_eq!(MockSk(0).cert(), Err(EcSkInvalid {}));
+
+        // Error formatting and conversions.
+        assert_eq!(EcSkInvalid::default().to_string(), "invalid secret key");
+        assert_eq!(EcPkInvalid::default().to_string(), "invalid public key");
+        assert_eq!(EcSigInvalid::default().to_string(), "invalid signature data");
+
+        assert_eq!(EcdhError::WeakPk.to_string(), "public key provided for the ECDH is a weak key");
+        assert_eq!(EcdhError::from(EcPkInvalid {}).to_string(), "invalid public key");
+        assert_eq!(EcdhError::from(EcSkInvalid {}).to_string(), "invalid secret key");
+
+        let io_err =
+            amplify::IoError::from(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        assert_eq!(EcSerError::from(io_err.clone()).to_string(), io_err.to_string());
+        assert_eq!(
+            EcSerError::InvalidKeyLength(15).to_string(),
+            "public key has invalid length 15"
+        );
+        assert_eq!(EcSerError::from(EcPkInvalid {}).to_string(), "invalid public key");
+        assert_eq!(
+            EcSerError::DataEncoding(s!("bad base")).to_string(),
+            "error parsing encoding: bad base"
+        );
+
+        assert_eq!(
+            EcVerifyError::WeakPk.to_string(),
+            "public key provided for the ECDH is weak key"
+        );
+        assert_eq!(EcVerifyError::from(EcPkInvalid {}).to_string(), "invalid public key");
+        assert_eq!(EcVerifyError::from(EcSigInvalid {}).to_string(), "invalid signature data");
+        assert!(EcVerifyError::SignatureMismatch
+            .to_string()
+            .contains("signature does not matches"));
+    }
+
+    #[cfg(feature = "multibase")]
+    #[test]
+    fn multibase_error_converts_into_ec_ser_error() {
+        let err = multibase::decode("!not-valid-multibase").unwrap_err();
+        let ser_err = EcSerError::from(err);
+        assert!(matches!(ser_err, EcSerError::DataEncoding(_)));
+    }
+
+    #[cfg(feature = "ec25519")]
+    #[test]
+    fn ec25519_error_conversions() {
+        use ec25519::Error;
+
+        assert_eq!(EcPkInvalid::from(Error::InvalidPublicKey), EcPkInvalid {});
+        assert_eq!(EcSkInvalid::from(Error::InvalidSecretKey), EcSkInvalid {});
+        assert!(matches!(EcSerError::from(Error::ParseError), EcSerError::DataEncoding(_)));
+
+        assert_eq!(EcdhError::from(Error::WeakPublicKey), EcdhError::WeakPk);
+        assert_eq!(EcdhError::from(Error::InvalidPublicKey), EcdhError::InvalidPk(EcPkInvalid {}));
+        assert_eq!(EcdhError::from(Error::InvalidSecretKey), EcdhError::InvalidSk(EcSkInvalid {}));
+
+        assert_eq!(EcVerifyError::from(Error::WeakPublicKey), EcVerifyError::WeakPk);
+        assert_eq!(
+            EcVerifyError::from(Error::InvalidPublicKey),
+            EcVerifyError::InvalidPk(EcPkInvalid {})
+        );
+        assert_eq!(EcVerifyError::from(Error::SignatureMismatch), EcVerifyError::SignatureMismatch);
+        assert_eq!(
+            EcVerifyError::from(Error::InvalidSignature),
+            EcVerifyError::InvalidSignature(EcSigInvalid {})
+        );
+    }
+
+    #[cfg(feature = "ec25519")]
+    #[test]
+    #[should_panic(expected = "should not generate")]
+    fn ec25519_pk_invalid_panics_on_unexpected_variant() {
+        let _ = EcPkInvalid::from(ec25519::Error::ParseError);
+    }
+
+    #[cfg(feature = "ec25519")]
+    #[test]
+    #[should_panic(expected = "should not generate")]
+    fn ec25519_sk_invalid_panics_on_unexpected_variant() {
+        let _ = EcSkInvalid::from(ec25519::Error::ParseError);
+    }
+
+    #[cfg(feature = "ec25519")]
+    #[test]
+    #[should_panic(expected = "should not generate")]
+    fn ec25519_ecdh_error_panics_on_unexpected_variant() {
+        let _ = EcdhError::from(ec25519::Error::ParseError);
+    }
+
+    #[cfg(feature = "ec25519")]
+    #[test]
+    #[should_panic(expected = "should not generate")]
+    fn ec25519_verify_error_panics_on_unexpected_variant() {
+        let _ = EcVerifyError::from(ec25519::Error::ParseError);
+    }
+}

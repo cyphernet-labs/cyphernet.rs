@@ -249,3 +249,267 @@ impl<S: EcSig> EidolonState<S> {
         data
     }
 }
+
+#[cfg(test)]
+mod test {
+    use amplify::Bytes32;
+    use cypher::display::{Encoding, MultiDisplay};
+    use cypher::{EcPkInvalid, EcSigInvalid, EcSk, EcSkInvalid, EcVerifyError};
+
+    use super::*;
+
+    #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+    struct TestPk([u8; 32]);
+
+    impl MultiDisplay<Encoding> for TestPk {
+        type Display = String;
+        fn display_fmt(&self, f: &Encoding) -> Self::Display { f.encode(&self.0) }
+    }
+
+    impl EcPk for TestPk {
+        const COMPRESSED_LEN: usize = 32;
+        const CURVE_NAME: &'static str = "TestCurve";
+        type Compressed = Bytes32;
+
+        fn base_point() -> Self { Self([1u8; 32]) }
+
+        fn to_pk_compressed(&self) -> Self::Compressed { Bytes32::from_byte_array(self.0) }
+
+        fn from_pk_compressed(pk: Self::Compressed) -> Result<Self, EcPkInvalid> {
+            Ok(Self(pk.to_byte_array()))
+        }
+
+        fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
+            let arr: [u8; 32] = slice.try_into().map_err(|_| EcPkInvalid::default())?;
+            Ok(Self(arr))
+        }
+    }
+
+    #[derive(Clone, Eq, PartialEq, Debug)]
+    struct TestSk(u8);
+
+    impl TestSk {
+        fn tag(id: u8, msg: &[u8]) -> [u8; 64] {
+            let mut out = [0u8; 64];
+            out[0] = id;
+            let mut acc = id.wrapping_mul(19);
+            for (i, b) in msg.iter().enumerate() {
+                acc = acc.wrapping_mul(37).wrapping_add(*b);
+                out[1 + (i % 63)] ^= acc;
+            }
+            out[63] = msg.len() as u8 ^ acc;
+            out
+        }
+    }
+
+    impl EcSk for TestSk {
+        type Pk = TestPk;
+
+        fn generate_keypair() -> (Self, Self::Pk) {
+            let sk = Self(1);
+            let pk = sk.to_pk().unwrap();
+            (sk, pk)
+        }
+
+        fn to_pk(&self) -> Result<Self::Pk, EcSkInvalid> {
+            let mut pk = [0u8; 32];
+            pk[0] = self.0;
+            Ok(TestPk(pk))
+        }
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    struct TestSig([u8; 64]);
+
+    impl AsRef<[u8]> for TestSig {
+        fn as_ref(&self) -> &[u8] { &self.0 }
+    }
+
+    impl MultiDisplay<Encoding> for TestSig {
+        type Display = String;
+        fn display_fmt(&self, f: &Encoding) -> Self::Display { f.encode(&self.0) }
+    }
+
+    impl EcSig for TestSig {
+        const COMPRESSED_LEN: usize = 64;
+        type Pk = TestPk;
+        type Compressed = [u8; 64];
+
+        fn to_sig_compressed(&self) -> Self::Compressed { self.0 }
+
+        fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid> {
+            Ok(Self(sig))
+        }
+
+        fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid> {
+            let arr: [u8; 64] = slice.try_into().map_err(|_| EcSigInvalid::default())?;
+            Ok(Self(arr))
+        }
+
+        fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError> {
+            if self.0 == TestSk::tag(pk.0[0], msg.as_ref()) {
+                Ok(())
+            } else {
+                Err(EcVerifyError::SignatureMismatch)
+            }
+        }
+    }
+
+    impl EcSign for TestSk {
+        type Sig = TestSig;
+
+        fn sign(&self, msg: impl AsRef<[u8]>) -> Self::Sig {
+            TestSig(Self::tag(self.0, msg.as_ref()))
+        }
+    }
+
+    fn make_identity(seed: u8) -> (TestSk, TestPk, Cert<TestSig>) {
+        let sk = TestSk(seed);
+        let pk = sk.to_pk().unwrap();
+        let cert = sk.cert().unwrap();
+        (sk, pk, cert)
+    }
+
+    #[test]
+    fn mutual_authentication_open_and_allowlisted() {
+        let (alice_sk, alice_pk, alice_cert) = make_identity(10);
+        let (bob_sk, bob_pk, bob_cert) = make_identity(20);
+        let (_, other_pk, _) = make_identity(30);
+        let nonce = b"noise-handshake-hash-session-binding";
+
+        // Open allowlists on both sides.
+        let mut initiator = EidolonState::initiator(alice_cert, vec![]);
+        let mut responder = EidolonState::responder(bob_cert, vec![]);
+
+        assert!(!initiator.is_init());
+        assert!(!responder.is_init());
+        assert!(!initiator.is_complete());
+        assert!(!responder.is_complete());
+        assert_eq!(initiator.remote_cert(), None);
+        assert_eq!(responder.remote_cert(), None);
+        assert_eq!(initiator.next_read_len(), 0);
+        assert_eq!(responder.next_read_len(), 0);
+
+        initiator.init(nonce);
+        responder.init(nonce);
+
+        assert!(initiator.is_init());
+        assert!(responder.is_init());
+        assert_eq!(initiator.next_read_len(), 0);
+        assert_eq!(responder.next_read_len(), 160);
+
+        let msg1 = initiator.advance(&[], &alice_sk).unwrap();
+        assert_eq!(msg1.len(), 160);
+        assert!(!initiator.is_complete());
+        assert_eq!(initiator.remote_cert(), None);
+        assert_eq!(initiator.next_read_len(), 160);
+
+        let msg2 = responder.advance(&msg1, &bob_sk).unwrap();
+        assert_eq!(msg2.len(), 160);
+        assert!(responder.is_complete());
+        assert_eq!(responder.next_read_len(), 0);
+        assert_eq!(responder.remote_cert(), Some(&alice_cert));
+
+        let done = initiator.advance(&msg2, &alice_sk).unwrap();
+        assert!(done.is_empty());
+        assert!(initiator.is_complete());
+        assert_eq!(initiator.next_read_len(), 0);
+        assert_eq!(initiator.remote_cert(), Some(&bob_cert));
+
+        // Advancing after completion returns Error::Completed.
+        assert_eq!(initiator.advance(&[], &alice_sk), Err(Error::Completed));
+        assert_eq!(responder.advance(&[], &bob_sk), Err(Error::Completed));
+
+        // Explicit multi-entry allowlist where matching ID is not the first element.
+        let mut init_allowed = EidolonState::initiator(alice_cert, vec![other_pk, bob_pk]);
+        let mut resp_allowed = EidolonState::responder(bob_cert, vec![other_pk, alice_pk]);
+        init_allowed.init(nonce);
+        resp_allowed.init(nonce);
+        let m1 = init_allowed.advance(&[], &alice_sk).unwrap();
+        let m2 = resp_allowed.advance(&m1, &bob_sk).unwrap();
+        assert!(init_allowed.advance(&m2, &alice_sk).unwrap().is_empty());
+        assert_eq!(init_allowed.remote_cert(), Some(&bob_cert));
+        assert_eq!(resp_allowed.remote_cert(), Some(&alice_cert));
+    }
+
+    #[test]
+    fn rejects_invalid_len_invalid_cert_sig_mismatch_and_unauthorized() {
+        let (alice_sk, alice_pk, alice_cert) = make_identity(1);
+        let (bob_sk, _, bob_cert) = make_identity(2);
+        let (_, mallory_pk, _) = make_identity(3);
+        let nonce = b"session-nonce";
+
+        let mut initiator = EidolonState::initiator(alice_cert, vec![]);
+        initiator.init(nonce);
+        let valid_msg = initiator.advance(&[], &alice_sk).unwrap();
+
+        // 1. Invalid lengths rejected by both responder and initiator.
+        for bad_len in [0usize, 1, 159, 161] {
+            let buf = vec![0u8; bad_len];
+            let mut resp = EidolonState::responder(bob_cert, vec![]);
+            resp.init(nonce);
+            assert_eq!(resp.advance(&buf, &bob_sk), Err(Error::InvalidLen(bad_len)));
+            assert_eq!(initiator.advance(&buf, &alice_sk), Err(Error::InvalidLen(bad_len)));
+        }
+
+        // 2. Corrupted self-signature inside certificate -> InvalidCert.
+        let mut bad_cert_msg = valid_msg.clone();
+        bad_cert_msg[40] ^= 0xff;
+        let mut resp = EidolonState::responder(bob_cert, vec![]);
+        resp.init(nonce);
+        assert_eq!(resp.advance(&bad_cert_msg, &bob_sk), Err(Error::InvalidCert));
+
+        // 3. Corrupted nonce signature or mismatched channel nonce -> SigMismatch.
+        let mut bad_nonce_sig_msg = valid_msg.clone();
+        bad_nonce_sig_msg[120] ^= 0xff;
+        let mut resp = EidolonState::responder(bob_cert, vec![]);
+        resp.init(nonce);
+        assert_eq!(resp.advance(&bad_nonce_sig_msg, &bob_sk), Err(Error::SigMismatch));
+
+        let mut resp_wrong_nonce = EidolonState::responder(bob_cert, vec![]);
+        resp_wrong_nonce.init(b"different-nonce");
+        assert_eq!(resp_wrong_nonce.advance(&valid_msg, &bob_sk), Err(Error::SigMismatch));
+
+        // 4. Valid credentials from peer not in allowlist -> Unauthorized(pk).
+        let mut resp_strict = EidolonState::responder(bob_cert, vec![mallory_pk]);
+        resp_strict.init(nonce);
+        assert_eq!(resp_strict.advance(&valid_msg, &bob_sk), Err(Error::Unauthorized(alice_pk)));
+
+        // Error Display formatting.
+        assert_eq!(
+            Error::<TestPk>::InvalidLen(42).to_string(),
+            "authorization message has invalid length 42"
+        );
+        assert_eq!(
+            Error::<TestPk>::InvalidCert.to_string(),
+            "the provided identity certificate doesn't contain a valid signature"
+        );
+        assert_eq!(
+            Error::<TestPk>::SigMismatch.to_string(),
+            "the provided credentials has invalid nonce signature"
+        );
+        assert!(Error::Unauthorized(alice_pk).to_string().contains("is not authorized"));
+        assert_eq!(
+            Error::<TestPk>::Completed.to_string(),
+            "authentication is complete and cant advance anymore"
+        );
+        assert!(!format!("{resp_strict:?}").is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "repeated call to init method")]
+    fn repeated_init_panics() {
+        let (_, _, cert) = make_identity(5);
+        let mut state = EidolonState::initiator(cert, vec![]);
+        state.init(b"n1");
+        state.init(b"n2");
+    }
+
+    #[test]
+    #[should_panic(expected = "advancing uninitialized state machine")]
+    fn advance_before_init_panics() {
+        let (sk, _, cert) = make_identity(6);
+        let mut state = EidolonState::responder(cert, vec![]);
+        let _ = state.advance(&[], &sk);
+    }
+}
