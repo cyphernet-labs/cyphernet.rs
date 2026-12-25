@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Network address types with minimal dependencies supporting SOCKS proxies,
@@ -108,7 +109,7 @@ pub mod tor;
 
 pub use host::HostName;
 #[cfg(feature = "dns")]
-pub use host::InetHost;
+pub use host::{DnsName, InetHost, InvalidDnsName};
 pub use net::{NetAddr, PartialAddr};
 #[cfg(any(feature = "p2p-ed25519", feature = "p2p-secp256k1"))]
 pub use p2p::{PeerAddr, PeerAddrParseError};
@@ -213,9 +214,15 @@ impl ToSocketAddr for std::net::SocketAddrV6 {
 }
 
 /// Error parsing network address.
-#[derive(Debug, Display, Error, From)]
+#[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum AddrParseError {
+    #[from]
+    #[cfg(feature = "dns")]
+    #[display(inner)]
+    /// invalid DNS host name
+    Dns(InvalidDnsName),
+
     #[from]
     #[cfg(feature = "tor")]
     #[display(inner)]

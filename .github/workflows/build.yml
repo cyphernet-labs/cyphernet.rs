@@ -42,11 +42,9 @@ jobs:
           - secp256k1
           - bip340
           - sha2
-          - sha3
-          - blake3
+          - ripemd
           - noise_x25519,noise_secp256k1
           - noise_x25519,noise_sha2
-          - noise_x25519,noise_blake3
           - pem
           - multibase
           - serde
@@ -90,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [ nightly, beta, stable, 1.69.0 ]
+        toolchain: [ nightly, beta, stable, 1.100.0 ]
     steps:
       - uses: actions/checkout@v2
       - name: Install rust ${{ matrix.toolchain }}

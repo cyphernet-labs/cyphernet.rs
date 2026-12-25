@@ -26,7 +26,7 @@ crate, with minimal non-optional dependencies and fast compile times:
 | Crate | Path in `cyphernet` | Docs | Description |
 | --- | --- | --- | --- |
 | [`cyphernet`](https://crates.io/crates/cyphernet) | `cyphernet` | [docs.rs](https://docs.rs/cyphernet) | Umbrella crate re-exporting cryptography, addresses, encryption, authentication, and proxy modules |
-| [`cyphergraphy`](./cyphergraphy) | `cyphernet::*` (`cypher`) | [docs.rs](https://docs.rs/cyphergraphy) | Implementation-independent traits and wrappers for ECDH (`X25519`), signatures (`Ed25519`), certificates, and digests (`SHA256`, `HMAC`) |
+| [`cyphergraphy`](./cyphergraphy) | `cyphernet::*` (`cypher`) | [docs.rs](https://docs.rs/cyphergraphy) | Implementation-independent traits and wrappers for ECDH (`X25519`), signatures (`Ed25519`), certificates, and `cypherhash` digests (`SHA256`, `RIPEMD160`, `HMAC`) |
 | [`cypheraddr`](./addr) | `cyphernet::addr` | [docs.rs](https://docs.rs/cypheraddr) | Strongly typed network addresses for IP, optional DNS, Tor, I2P, Nym, proxies, and P2P public keys |
 | [`noise-framework`](./noise) | `cyphernet::encrypt::noise` | [docs.rs](https://docs.rs/noise-framework) | Pure-Rust SANS-IO Noise Protocol Framework state machine supporting all 12 interactive fundamental handshake patterns |
 | [`eidolon-auth`](./eidolon) | `cyphernet::auth::eidolon` | [docs.rs](https://docs.rs/eidolon-auth) | Binary peer authentication protocol decoupled from the underlying encryption layer |
@@ -41,7 +41,8 @@ Network addresses provided by `cypheraddr` let applications handle overlay
 networks and peer identities uniformly while optionally forbidding clearnet DNS
 at compile time (by omitting the `dns` feature):
 
-- `InetHost` *(feature `dns`)* — IP address or OS-resolved DNS name.
+- `DnsName` *(feature `dns`)* — RFC 1123 graphic ASCII DNS name confined to `1..=255` octets.
+- `InetHost` *(feature `dns`)* — IP address or OS-resolved `DnsName`.
 - `HostName` — IP, DNS, Tor (`.onion`), I2P (`.i2p` / `.b32.i2p` / `.i2p.alt`),
   or Nym host name without port or proxy metadata.
 - `NetAddr<H>` — any `Host` paired with a mandatory `u16` port.
@@ -74,8 +75,8 @@ application requires:
 | Mixnets & DNS | `tor`, `i2p`, `nym`, `mixnets`, `dns` | Enables Tor, I2P, Nym (`mixnets` enables all three), and DNS address/SOCKS5 support |
 | P2P addresses | `p2p-ed25519`, `p2p-secp256k1` | Enables `addr::PeerAddr` with Ed25519 or Secp256k1 node keys |
 | Elliptic curves | `x25519`, `ed25519`, `secp256k1`, `bip340` | Enables elliptic-curve primitives in `cyphergraphy` |
-| Digests | `sha2`, `sha3`, `blake3` | Enables digest backends in `cyphergraphy` |
-| Noise protocol | `noise-framework`, `noise_all`, `noise_x25519`, `noise_secp256k1`, `noise_sha2`, `noise_sha3`, `noise_blake3` | Enables `cyphernet::encrypt::noise` with the chosen curves and digests |
+| Digests | `sha2`, `ripemd` | Enables `cypherhash`-backed `Sha256`, `Ripemd160`, and `Hmac` backends in `cyphergraphy` |
+| Noise protocol | `noise-framework`, `noise_all`, `noise_x25519`, `noise_secp256k1`, `noise_sha2` | Enables `cyphernet::encrypt::noise` with the chosen curves and digests |
 | Encodings | `pem`, `multibase`, `serde` | Enables PEM/DER keys, Multibase formatting, and `serde` support |
 
 
@@ -124,7 +125,7 @@ let mut auth = cyphernet::auth::eidolon::EidolonState::initiator(cert, vec![]);
 auth.init(session_hash);
 ```
 
-Minimum Supported Rust Version (MSRV): **1.69**.
+Minimum Supported Rust Version (MSRV): **1.100.0**.
 
 
 ## Documentation

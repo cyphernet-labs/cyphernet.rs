@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Cyphernet is a suite of libraries for privacy-preserving networking and
@@ -104,10 +105,10 @@
 //! - `p2p-ed25519`, `p2p-secp256k1`: enables `addr::PeerAddr` authenticated P2P addresses.
 //! - `x25519`, `ed25519`, `secp256k1`, `bip340`: enables elliptic-curve implementations in
 //!   `cyphergraphy`.
-//! - `sha2`, `sha3`, `blake3`: enables cryptographic digest backends in `cyphergraphy`.
-//! - `noise-framework`, `noise_all`, `noise_x25519`, `noise_secp256k1`, `noise_sha2`, `noise_sha3`,
-//!   `noise_blake3`: enables `encrypt::noise` in [`encrypt`] with the selected curve and digest
-//!   backends.
+//! - `sha2`, `ripemd`: enables `cypherhash`-backed `Sha256`, `Ripemd160`, and HMAC digest backends
+//!   in `cyphergraphy`.
+//! - `noise-framework`, `noise_all`, `noise_x25519`, `noise_secp256k1`, `noise_sha2`: enables
+//!   `encrypt::noise` in [`encrypt`] with the selected curve and digest backends.
 //! - `pem`, `multibase`, `serde`: enables PEM/DER key import/export, Multibase key/signature
 //!   formatting, and `serde` serialization.
 //!
@@ -182,7 +183,7 @@ pub mod encrypt {
 }
 
 /// Network peer authentication protocols decoupled from transport encryption.
-#[cfg(any(feature = "eidolon"))]
+#[cfg(feature = "eidolon")]
 pub mod auth {
     /// Eidolon binary authentication state machine (`eidolon-auth`).
     #[cfg(feature = "eidolon")]

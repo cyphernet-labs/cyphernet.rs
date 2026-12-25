@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Implementation-independent abstractions for main cryptographic algorithms
@@ -52,8 +53,10 @@
     not(feature = "ed25519"),
     doc = "  - `ed25519` *(feature `ed25519`)*: Edwards25519 keys and Ed25519 EdDSA signatures."
 )]
-//! - **Cryptographic digests**: [`Digest`], [`Digest32`], [`Digest64`], [`KeyedDigest`],
-//!   [`HmacDigest`], generic [`Hmac`], and `Sha256` *(feature `sha2`)*.
+//! - **Cryptographic digests**: [`Digest`], [`MidstateDigest`], [`Digest20`], [`Digest32`],
+//!   [`Digest64`], [`KeyedDigest`], [`HmacDigest`], [`Hmac`], [`SimpleHmac`], [`ct_eq`],
+//!   [`zeroize_bytes`], `Sha256` *(feature `sha2`)*, and `Ripemd160` *(feature `ripemd`)*
+//!   re-exported from `cypherhash`.
 //! - **Multi-format display**: [`display::Encoding`] and [`display::MultiDisplay`] for formatting
 //!   keys, signatures, and certificates in hexadecimal, Base32, Base58, Base64, or Multibase
 //!   *(feature `multibase`)*.
@@ -65,7 +68,7 @@
 //! - `ec25519`: enables base Curve25519/Ed25519 error conversions via `ec25519`.
 //! - `keygen_25519`: enables random key generation for 25519 curves.
 //! - `secp256k1`, `keygen_secp256k1`, `bip340`: Secp256k1 curve and BIP340 Schnorr feature flags.
-//! - `sha2`, `sha3`, `blake3`: cryptographic hash function backends.
+//! - `cypherhash`, `sha2`, `ripemd`: pure-Rust `Sha256`, `Ripemd160`, and `Hmac` digest backends.
 //! - `multibase`: human-readable Base32/Base58/Base64/Multibase key and signature encodings.
 //! - `pem`: PEM and DER import/export for Ed25519 keys.
 //! - `serde`: `serde` serialization and deserialization support.
@@ -80,11 +83,14 @@
 
 #[macro_use]
 extern crate amplify;
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", feature = "ed25519"))]
 #[macro_use]
 extern crate serde;
+#[cfg(feature = "secp256k1")]
+use secp256k1 as _;
+#[cfg(all(feature = "serde", not(feature = "ed25519")))]
+use serde as _;
 
-mod digest;
 #[cfg(feature = "x25519")]
 pub mod x25519;
 #[cfg(feature = "ed25519")]
@@ -95,24 +101,31 @@ pub mod display;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 
-pub use digest::*;
+pub use cypherhash::{
+    ct_eq, zeroize_bytes, Digest, Digest20, Digest32, Digest64, Hmac, HmacDigest, KeyedDigest,
+    MidstateDigest, SimpleHmac,
+};
+#[cfg(feature = "ripemd")]
+pub use cypherhash::{ripemd160, HmacRipemd160, Ripemd160};
+#[cfg(feature = "sha2")]
+pub use cypherhash::{sha256, HmacSha256, Sha256};
 
 use crate::display::{Encoding, MultiDisplay};
 
 /// Error indicating that raw bytes do not represent a valid elliptic-curve secret key.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, Default)]
 #[display("invalid secret key")]
 #[non_exhaustive]
 pub struct EcSkInvalid {}
 
 /// Error indicating that raw bytes do not represent a valid elliptic-curve public key.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, Default)]
 #[display("invalid public key")]
 #[non_exhaustive]
 pub struct EcPkInvalid {}
 
 /// Error indicating that raw bytes do not represent a valid elliptic-curve signature.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, Default)]
 #[display("invalid signature data")]
 #[non_exhaustive]
 pub struct EcSigInvalid {}
@@ -144,7 +157,8 @@ pub enum EcSerError {
     /// I/O error while reading or writing key material
     #[display(inner)]
     #[from]
-    Io(amplify::IoError),
+    #[from(std::io::Error)]
+    Io(amplify::io::IoError),
 
     /// public key has invalid length {0}
     InvalidKeyLength(usize),
@@ -234,7 +248,7 @@ pub trait EcSig: Clone + Eq + Sized + Send + AsRef<[u8]> + Debug + MultiDisplay<
     type Pk: EcPk;
     /// Fixed-size compressed byte representation of the signature.
     // TODO: When generic_const_exprs arrive switch to Self::COMPRESSED_LEN arrays
-    type Compressed: Copy + Sized + Send + AsRef<[u8]>;
+    type Compressed: Copy + Sized + Eq + Ord + Hash + AsRef<[u8]> + Send + Debug + Display;
 
     /// Serializes the signature into its compressed fixed-size representation.
     fn to_sig_compressed(&self) -> Self::Compressed;
@@ -419,7 +433,7 @@ impl From<multibase::Error> for EcSerError {
 
 #[cfg(test)]
 mod test {
-    use amplify::Bytes32;
+    use amplify::{Bytes, Bytes32};
 
     use super::*;
 
@@ -454,12 +468,9 @@ mod test {
         }
 
         fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
-            if slice.len() != Self::COMPRESSED_LEN {
-                return Err(EcPkInvalid {});
-            }
-            let mut b = [0u8; 32];
-            b.copy_from_slice(slice);
-            Self::from_pk_compressed(Bytes32::from_byte_array(b))
+            Bytes32::from_slice(slice)
+                .map_err(|_| EcPkInvalid {})
+                .and_then(Self::from_pk_compressed)
         }
     }
 
@@ -495,21 +506,23 @@ mod test {
     impl EcSig for MockSig {
         const COMPRESSED_LEN: usize = 2;
         type Pk = MockPk;
-        type Compressed = [u8; 2];
+        type Compressed = Bytes<2>;
 
-        fn to_sig_compressed(&self) -> Self::Compressed { self.0 }
+        fn to_sig_compressed(&self) -> Self::Compressed { Bytes::from_byte_array(self.0) }
 
         fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid> {
-            if sig == [0, 0] {
+            let raw = sig.to_byte_array();
+            if raw == [0, 0] {
                 Err(EcSigInvalid {})
             } else {
-                Ok(Self(sig))
+                Ok(Self(raw))
             }
         }
 
         fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid> {
-            let arr: [u8; 2] = slice.try_into().map_err(|_| EcSigInvalid {})?;
-            Self::from_sig_compressed(arr)
+            Bytes::<2>::from_slice(slice)
+                .map_err(|_| EcSigInvalid {})
+                .and_then(Self::from_sig_compressed)
         }
 
         fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError> {
@@ -563,9 +576,21 @@ mod test {
         assert_eq!(EcdhError::from(EcPkInvalid {}).to_string(), "invalid public key");
         assert_eq!(EcdhError::from(EcSkInvalid {}).to_string(), "invalid secret key");
 
-        let io_err =
-            amplify::IoError::from(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        let std_io = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        let io_err = amplify::io::IoError::from(std_io);
         assert_eq!(EcSerError::from(io_err.clone()).to_string(), io_err.to_string());
+        assert_eq!(
+            EcSerError::from(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")),
+            EcSerError::Io(io_err)
+        );
+
+        // Constant-time comparison and safe byte zeroization.
+        assert!(ct_eq(b"cyphernet", b"cyphernet"));
+        assert!(!ct_eq(b"cyphernet", b"cypherneX"));
+        assert!(!ct_eq(b"cyphernet", b"short"));
+        let mut secret = [0xAAu8; 32];
+        zeroize_bytes(&mut secret);
+        assert_eq!(secret, [0u8; 32]);
         assert_eq!(
             EcSerError::InvalidKeyLength(15).to_string(),
             "public key has invalid length 15"

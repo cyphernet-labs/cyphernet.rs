@@ -17,12 +17,11 @@ name = "cypher"
 
 [dependencies]
 amplify = { workspace = true }
+# Digests
+cypherhash = { workspace = true }
 # Elliptic curves
 secp256k1 = { version = "0.29.0", features = ["rand"], optional = true }
 ec25519 = { version = "0.1.0", default-features = false, optional = true }
-sha2 = { version = "0.10.6", optional = true }
-sha3 = { version = "0.10.6", optional = true }
-blake3 = { version = "1.3.3", optional = true }
 # Encodings
 multibase = { version = "0.9.1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -37,14 +36,14 @@ keygen_secp256k1 = ["secp256k1"]
 bip340 = ["secp256k1"]
 
 ## Digests:
-sha2 = ["dep:sha2"]
-sha3 = ["dep:sha3"]
-blake3 = ["dep:blake3"]
+cypherhash = []
+sha2 = []
+ripemd = []
 
 ## Encodings:
 multibase = ["dep:multibase"]
-# Ed25519 public keys use their Multibase string representation with Serde.
-serde = ["dep:serde", "multibase"]
+# Ed25519 public keys and signatures use their Multibase string representation with Serde.
+serde = ["dep:serde", "amplify/serde", "amplify/ascii-serde", "multibase"]
 
 # Other:
 pem = ["ec25519/pem", "ec25519/std"]

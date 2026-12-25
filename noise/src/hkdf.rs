@@ -20,53 +20,19 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use cypher::Digest;
+use cypher::{zeroize_bytes, Digest, SimpleHmac};
 
 use crate::ChainingKey;
 
-// Allows 1 or more inputs and "concatenates" them together using the input()
-// function of HmacEngine::<Sha256>
 fn hmac_hash<D: Digest>(
     key: impl AsRef<[u8]>,
     inputs: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> D::Output {
-    let mut ipad = [0x36u8; 128];
-    let mut opad = [0x5cu8; 128];
-    let mut iengine = D::new();
-    let mut oengine = D::new();
-
-    let key = key.as_ref();
-    if key.len() > D::BLOCK_LEN {
-        let hash = D::digest(key);
-        for (b_i, b_h) in ipad.iter_mut().zip(hash.as_ref()) {
-            *b_i ^= *b_h;
-        }
-        for (b_o, b_h) in opad.iter_mut().zip(hash.as_ref()) {
-            *b_o ^= *b_h;
-        }
-    } else {
-        for (b_i, b_h) in ipad.iter_mut().zip(key) {
-            *b_i ^= *b_h;
-        }
-        for (b_o, b_h) in opad.iter_mut().zip(key) {
-            *b_o ^= *b_h;
-        }
-    };
-
-    iengine.input(&ipad[..D::BLOCK_LEN]);
-    oengine.input(&opad[..D::BLOCK_LEN]);
-
-    for buf in inputs {
-        iengine.input(buf);
-    }
-
-    let ihash = iengine.finalize();
-    oengine.input(ihash.as_ref());
-    oengine.finalize()
+    SimpleHmac::<D>::mac_concat(key, inputs)
 }
 
 fn _hkdf<D: Digest>(
-    chaining_key: ChainingKey<D>,
+    chaining_key: &ChainingKey<D>,
     input_material: impl AsRef<[u8]>,
 ) -> (D::Output, D::Output, D::Output) {
     // Sets temp_key = HMAC-HASH(chaining_key, input_key_material).
@@ -82,22 +48,24 @@ fn _hkdf<D: Digest>(
 }
 
 /// Implements HKDF defined in [RFC 5869](https://tools.ietf.org/html/rfc5869pub).
-/// Returns the first 64 octets as two 32 byte arrays.
+/// Returns the first two `D::DIGEST_SIZE`-octet outputs and scrubs the intermediate PRK.
 pub(crate) fn hkdf_2<D: Digest>(
-    chaining_key: ChainingKey<D>,
+    chaining_key: &ChainingKey<D>,
     input_material: impl AsRef<[u8]>,
 ) -> (D::Output, D::Output) {
-    let (_, output1, output2) = _hkdf::<D>(chaining_key, input_material);
+    let (mut temp_key, output1, output2) = _hkdf::<D>(chaining_key, input_material);
+    zeroize_bytes(temp_key.as_mut());
     (output1, output2)
 }
 
 pub(crate) fn hkdf_3<D: Digest>(
-    chaining_key: ChainingKey<D>,
+    chaining_key: &ChainingKey<D>,
     input_material: impl AsRef<[u8]>,
 ) -> (D::Output, D::Output, D::Output) {
-    let (temp_key, output1, output2) = _hkdf::<D>(chaining_key, input_material);
+    let (mut temp_key, output1, output2) = _hkdf::<D>(chaining_key, input_material);
     // Sets output3 = HMAC-HASH(temp_key, output2 || byte(0x03)).
-    let output3 = hmac_hash::<D>(temp_key, [output2.as_ref(), &[3][..]]);
+    let output3 = hmac_hash::<D>(temp_key.as_ref(), [output2.as_ref(), &[3][..]]);
+    zeroize_bytes(temp_key.as_mut());
 
     (output1, output2, output3)
 }
@@ -117,13 +85,12 @@ mod test {
     struct TestSha512(Sha512);
 
     impl Digest for TestSha512 {
-        const DIGEST_NAME: &'static str = "SHA512";
-        const OUTPUT_LEN: usize = 64;
-        const BLOCK_LEN: usize = 128;
+        const NAME: &'static str = "SHA512";
         type Output = [u8; 64];
+        type Block = [u8; 128];
 
         fn new() -> Self { Self(Sha512::new()) }
-        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn update(&mut self, data: &[u8]) { self.0.update(data); }
         fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
     }
 
@@ -131,13 +98,12 @@ mod test {
     struct TestBlake2s(Blake2s256);
 
     impl Digest for TestBlake2s {
-        const DIGEST_NAME: &'static str = "BLAKE2s";
-        const OUTPUT_LEN: usize = 32;
-        const BLOCK_LEN: usize = 64;
+        const NAME: &'static str = "BLAKE2s";
         type Output = [u8; 32];
+        type Block = [u8; 64];
 
         fn new() -> Self { Self(Blake2s256::new()) }
-        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn update(&mut self, data: &[u8]) { self.0.update(data); }
         fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
     }
 
@@ -145,13 +111,12 @@ mod test {
     struct TestBlake2b(Blake2b512);
 
     impl Digest for TestBlake2b {
-        const DIGEST_NAME: &'static str = "BLAKE2b";
-        const OUTPUT_LEN: usize = 64;
-        const BLOCK_LEN: usize = 128;
+        const NAME: &'static str = "BLAKE2b";
         type Output = [u8; 64];
+        type Block = [u8; 128];
 
         fn new() -> Self { Self(Blake2b512::new()) }
-        fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+        fn update(&mut self, data: &[u8]) { self.0.update(data); }
         fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
     }
 
@@ -178,7 +143,7 @@ mod test {
     #[test]
     fn rfc_5869_test_vector_3() {
         let ikm = Vec::<u8>::from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap();
-        let (t1, t2) = hkdf_2::<Sha256>([0u8; 32], &ikm);
+        let (t1, t2) = hkdf_2::<Sha256>(&[0u8; 32], &ikm);
 
         let mut calculated_okm = t1.to_vec();
         calculated_okm.extend_from_slice(&t2);
@@ -191,7 +156,7 @@ mod test {
             .unwrap()
         );
 
-        let (o1, o2, o3) = hkdf_3::<Sha256>([0u8; 32], &ikm);
+        let (o1, o2, o3) = hkdf_3::<Sha256>(&[0u8; 32], &ikm);
         assert_eq!((o1, o2), (t1, t2));
         let prk = hmac_hash::<Sha256>([0u8; 32], [&ikm]);
         assert_eq!(
@@ -205,12 +170,12 @@ mod test {
     fn rfc_4231_hmac_sha256_and_sha512_vectors() {
         fn check<D: Digest>(key: &[u8], message: &[u8], expected: &str) {
             let tag = hmac_hash::<D>(key, [message]);
-            let mut mac = cypher::Hmac::<D>::keyed(key);
-            mac.input(message);
+            let mut mac = cypher::SimpleHmac::<D>::keyed(key);
+            mac.update(message);
             assert_eq!(mac.finalize(), tag);
 
             // Section 4.6 specifies a 128-bit tag for case 5 only.
-            let len = if expected.len() == 32 { 16 } else { D::OUTPUT_LEN };
+            let len = if expected.len() == 32 { 16 } else { D::DIGEST_SIZE };
             assert_eq!(tag.as_ref()[..len].to_hex(), expected);
         }
 
@@ -304,8 +269,8 @@ mod test {
 
     fn assert_noise_hkdf_spec<D: Digest>(ck: D::Output) {
         for ikm in [&b""[..], &b"shared-dh-secret-material"[..], &[0xffu8; 96][..]] {
-            let (k1, k2) = hkdf_2::<D>(ck, ikm);
-            let (o1, o2, o3) = hkdf_3::<D>(ck, ikm);
+            let (k1, k2) = hkdf_2::<D>(&ck, ikm);
+            let (o1, o2, o3) = hkdf_3::<D>(&ck, ikm);
             assert_eq!(k1, o1);
             assert_eq!(k2, o2);
             assert!(o1 != o2);

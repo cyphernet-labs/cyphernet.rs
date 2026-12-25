@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Minimalistic pure-Rust SANS-IO SOCKS5 client state machine.
@@ -84,22 +85,33 @@ extern crate amplify;
 mod encoding;
 mod error;
 
-use std::io;
-
+use amplify::confined_io::ConfinedWriter;
+use amplify::io::traits::Write as _;
+use amplify::io::Cursor;
 use cypheraddr::{Host, HostName, NetAddr};
+pub use encoding::{Encoding, EncodingError};
 pub use error::ServerError;
 
-use crate::encoding::{Encoding, EncodingError, DOMAIN, IPV4, IPV6};
+use crate::encoding::{DOMAIN, IPV4, IPV6};
+
+/// Minimum valid SOCKS5 `CONNECT` request or reply frame size in bytes (`VER, CMD, RSV, ATYP=3,
+/// LEN=1, 1B host, 2B port`).
+const MIN_SOCKS5_CONNECT_LEN: usize = 8;
+/// Maximum valid SOCKS5 `CONNECT` request or reply frame size in bytes (`VER, CMD, RSV, ATYP=3,
+/// LEN=255, 255B host, 2B port`).
+const MAX_SOCKS5_FRAME_LEN: usize = 262;
 
 /// Errors produced by the [`Socks5`] client handshake state machine.
-#[derive(Debug, Display, Error, From)]
-#[display(inner)]
+#[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
+#[display(doc_comments)]
 pub enum Error {
     /// SOCKS5 server rejected the connection request with an error reply code.
     #[from]
+    #[display(inner)]
     Server(ServerError),
     /// Wire-level address or protocol encoding/decoding error.
     #[from]
+    #[display(inner)]
     Encoding(EncodingError),
 
     /// invalid server reply
@@ -119,7 +131,7 @@ pub enum Error {
 }
 
 /// SANS-IO state machine representing a client-side SOCKS5 `CONNECT` handshake.
-#[derive(Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Socks5 {
     /// Initial state holding the destination address and `force_proxy` flag.
     Initial(NetAddr<HostName>, bool),
@@ -160,57 +172,100 @@ impl Socks5 {
     /// authentication, sends a malformed address, or if the state machine has already completed
     /// ([`Error::Completed`]) or closed ([`Error::Closed`]).
     pub fn advance(&mut self, input: &[u8]) -> Result<Vec<u8>, Error> {
+        let expected_read_len = self.next_read_len();
         match self {
             Socks5::Initial(addr, false) if !addr.requires_proxy() => {
+                if !input.is_empty() {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    return Err(Error::InvalidReply);
+                }
                 *self = Socks5::Active(addr.clone());
                 Ok(vec![])
             }
             Socks5::Initial(addr, _) => {
-                debug_assert!(input.is_empty());
+                if !input.is_empty() {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    return Err(Error::InvalidReply);
+                }
                 let out = vec![0x05, 0x01, 0x00];
                 *self = Socks5::Connected(addr.clone());
                 Ok(out)
             }
             Socks5::Connected(addr) => {
-                debug_assert_eq!(input.len(), 2);
-                if input[0] != 0x05 {
-                    *self = Socks5::Failed(Error::VersionNotSupported(input[0]));
-                    return Err(Error::VersionNotSupported(input[0]));
+                let &[ver, method] = input else {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    return Err(Error::InvalidReply);
+                };
+                if ver != 0x05 {
+                    *self = Socks5::Failed(Error::VersionNotSupported(ver));
+                    return Err(Error::VersionNotSupported(ver));
                 }
-                if input[1] != 0x00 {
+                if method != 0x00 {
                     *self = Socks5::Failed(Error::AuthRequired);
                     return Err(Error::AuthRequired);
                 }
 
-                let mut out = vec![0x05, 0x01, 0x00];
-                addr.encode(&mut out)?;
+                let mut writer =
+                    ConfinedWriter::<Vec<u8>, MIN_SOCKS5_CONNECT_LEN, MAX_SOCKS5_FRAME_LEN>::vec();
+                if let Err(err) = writer
+                    .write_all(&[0x05, 0x01, 0x00])
+                    .map_err(EncodingError::from)
+                    .and_then(|()| addr.encode(&mut writer))
+                {
+                    let err = Error::from(err);
+                    *self = Socks5::Failed(err.clone());
+                    return Err(err);
+                }
+                let out = writer.try_release().map_err(|_| {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    Error::InvalidReply
+                })?;
                 *self = Socks5::Awaiting;
                 Ok(out)
             }
             Socks5::Awaiting => {
-                debug_assert_eq!(input.len(), 5);
-                if input[0] != 0x05 {
-                    *self = Socks5::Failed(Error::VersionNotSupported(input[0]));
-                    return Err(Error::VersionNotSupported(input[0]));
+                let &[ver, rep, rsv, atyp, first] = input else {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    return Err(Error::InvalidReply);
+                };
+                if ver != 0x05 {
+                    *self = Socks5::Failed(Error::VersionNotSupported(ver));
+                    return Err(Error::VersionNotSupported(ver));
                 }
-                if input[2] != 0x00 {
-                    *self = Socks5::Failed(Error::Encoding(EncodingError::InvalidReserveByte));
-                    return Err(Error::Encoding(EncodingError::InvalidReserveByte));
+                if rsv != 0x00 {
+                    let err = Error::Encoding(EncodingError::InvalidReserveByte);
+                    *self = Socks5::Failed(err.clone());
+                    return Err(err);
                 }
-                if input[1] != 0x00 {
-                    let err = ServerError::from(input[1]);
-                    *self = Socks5::Rejected(err, input[3], input[4]);
+                if rep != 0x00 {
+                    let err = ServerError::from(rep);
+                    *self = Socks5::Rejected(err, atyp, first);
                 } else {
-                    *self = Socks5::Reading(input[3], input[4]);
+                    *self = Socks5::Reading(atyp, first);
                 }
                 Ok(vec![])
             }
             Socks5::Reading(code1, code2) => {
+                if input.len() != expected_read_len {
+                    *self = Socks5::Failed(Error::InvalidReply);
+                    return Err(Error::InvalidReply);
+                }
                 let mut vec = Vec::with_capacity(input.len() + 2);
                 vec.extend_from_slice(&[*code1, *code2]);
                 vec.extend_from_slice(input);
-                let mut cursor = io::Cursor::new(vec);
-                let addr = NetAddr::<HostName>::decode(&mut cursor)?;
+                let mut cursor = Cursor::new(vec);
+                let addr = match NetAddr::<HostName>::decode(&mut cursor) {
+                    Ok(addr) if cursor.is_eof() => addr,
+                    Ok(_) => {
+                        *self = Socks5::Failed(Error::InvalidReply);
+                        return Err(Error::InvalidReply);
+                    }
+                    Err(e) => {
+                        let err = Error::from(e);
+                        *self = Socks5::Failed(err.clone());
+                        return Err(err);
+                    }
+                };
                 *self = Socks5::Active(addr);
                 Ok(vec![])
             }
@@ -279,7 +334,7 @@ mod test {
     #[test]
     fn rfc1928_domain_length_counts_octets_and_excludes_the_port() {
         // Sections 4–6 specify a single length octet, no NUL terminator and a big-endian port.
-        let name = "a".repeat(255);
+        let name: cypheraddr::DnsName = "a".repeat(255).parse().unwrap();
         let target = NetAddr::new(HostName::Dns(name.clone()), 443);
         let mut client = Socks5::with(target.clone(), true);
         client.advance(&[]).unwrap();
@@ -346,7 +401,7 @@ mod test {
     #[cfg(feature = "dns")]
     #[test]
     fn socks5_connect_with_domain_bound_reply() {
-        let target = NetAddr::new(HostName::Dns(s!("example.com")), 443);
+        let target = NetAddr::new(HostName::Dns("example.com".parse().unwrap()), 443);
         let mut socks = Socks5::with(target, true);
         let _ = socks.advance(&[]).unwrap();
         let req = socks.advance(&[0x05, 0x00]).unwrap();
@@ -359,8 +414,8 @@ mod test {
         rest.extend_from_slice(&1080u16.to_be_bytes());
         assert_eq!(rest.len(), socks.next_read_len());
         assert!(socks.advance(&rest).unwrap().is_empty());
-        let expected_bound = NetAddr::new(HostName::Dns(s!("proxy.local")), 1080);
-        assert!(matches!(&socks, Socks5::Active(addr) if addr == &expected_bound));
+        let expected_bound = NetAddr::new(HostName::Dns("proxy.local".parse().unwrap()), 1080);
+        assert_eq!(socks, Socks5::Active(expected_bound));
     }
 
     #[test]
@@ -410,18 +465,47 @@ mod test {
         }
 
         // 5. Unknown ATYP on accepted reply transitions to Reading(_, _) with next_read_len == 1,
-        // and fails decoding with EncodingError::UnknownHostCode.
+        // and fails decoding with EncodingError::UnknownHostCode while closing the state machine.
         let mut s = Socks5::with(target_v4(), true);
         let _ = s.advance(&[]).unwrap();
         let _ = s.advance(&[0x05, 0x00]).unwrap();
         assert!(s.advance(&[0x05, 0x00, 0x00, 0x77, 0x00]).unwrap().is_empty());
         assert_eq!(s.next_read_len(), 1);
-        assert!(matches!(
-            s.advance(&[0x00]),
-            Err(Error::Encoding(EncodingError::UnknownHostCode(0x77)))
-        ));
+        assert_eq!(s.advance(&[0x00]), Err(Error::Encoding(EncodingError::UnknownHostCode(0x77))));
+        assert_eq!(s.next_read_len(), 0);
+        assert_eq!(s.advance(&[]), Err(Error::Closed));
 
-        // 6. Error Display and From conversions.
+        // 6. Malformed/truncated slice lengths in every state return Error::InvalidReply instead
+        // of panicking in release builds, and transition the state machine to Failed.
+        let mut s_init = Socks5::with(target_v4(), true);
+        assert_eq!(s_init.advance(&[0x05]), Err(Error::InvalidReply));
+        assert_eq!(s_init, Socks5::Failed(Error::InvalidReply));
+        assert_eq!(s_init.advance(&[]), Err(Error::Closed));
+
+        let mut s_bypass = Socks5::with(target_v4(), false);
+        assert_eq!(s_bypass.advance(&[0x05]), Err(Error::InvalidReply));
+        assert_eq!(s_bypass, Socks5::Failed(Error::InvalidReply));
+
+        for bad_greeting in [&[][..], &[0x05][..], &[0x05, 0x00, 0x00][..]] {
+            let mut s_conn = Socks5::with(target_v4(), true);
+            s_conn.advance(&[]).unwrap();
+            assert_eq!(s_conn.advance(bad_greeting), Err(Error::InvalidReply));
+            assert_eq!(s_conn, Socks5::Failed(Error::InvalidReply));
+        }
+
+        for bad_hdr in [&[][..], &[0x05, 0x00, 0x00][..], &[0x05, 0x00, 0x00, IPV4, 127, 0][..]] {
+            let mut s_await = Socks5::Awaiting;
+            assert_eq!(s_await.advance(bad_hdr), Err(Error::InvalidReply));
+            assert_eq!(s_await, Socks5::Failed(Error::InvalidReply));
+        }
+
+        for bad_tail in [&[0, 0, 1, 0x04][..], &[0, 0, 1, 0x04, 0x38, 0x99][..]] {
+            let mut s_read = Socks5::Reading(IPV4, 127);
+            assert_eq!(s_read.advance(bad_tail), Err(Error::InvalidReply));
+            assert_eq!(s_read, Socks5::Failed(Error::InvalidReply));
+        }
+
+        // 7. Error Display and From conversions.
         assert_eq!(
             Error::from(ServerError::HostUnreachable).to_string(),
             ServerError::HostUnreachable.to_string()
@@ -430,8 +514,11 @@ mod test {
             Error::from(EncodingError::AddrNotSupported).to_string(),
             EncodingError::AddrNotSupported.to_string()
         );
-        assert!(!Error::InvalidReply.to_string().is_empty());
-        assert!(!Error::VersionNotSupported(4).to_string().is_empty());
+        assert_eq!(Error::InvalidReply.to_string(), "invalid server reply");
+        assert_eq!(
+            Error::VersionNotSupported(4).to_string(),
+            "not supported SOCKS protocol version 4"
+        );
         assert!(!Error::AuthRequired.to_string().is_empty());
         assert!(!Error::Completed.to_string().is_empty());
         assert!(!Error::Closed.to_string().is_empty());

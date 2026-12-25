@@ -159,3 +159,32 @@ fn eidolon_authenticates_both_peers_over_the_noise_channel() {
     assert_eq!(alice.remote_cert(), Some(&bob_cert));
     assert_eq!(bob.remote_cert(), Some(&alice_cert));
 }
+
+#[cfg(all(feature = "sha2", feature = "ripemd", feature = "dns"))]
+#[test]
+fn cypherhash_digests_and_confined_dns_socks5_interop() {
+    use cyphernet::addr::DnsName;
+    use cyphernet::{Hmac, HmacRipemd160, HmacSha256, Ripemd160, Sha256};
+
+    let payload = b"cyphernet-amplify-v5-cypherhash";
+    let sha = Sha256::digest(payload);
+    let ripemd = Ripemd160::digest(&sha);
+    assert_eq!(ripemd.len(), 20);
+
+    let key = b"channel-mac-key";
+    let sha_tag = Hmac::<Sha256>::mac(key, payload);
+    assert!(!Hmac::<Sha256>::new(key).verify_slice(&sha_tag));
+    let mut mac256 = Hmac::<Sha256>::new(key);
+    mac256.update(payload);
+    assert!(mac256.verify(&sha_tag));
+    assert!(HmacSha256::new(key).chain_update(payload).verify(&sha_tag));
+
+    let ripemd_tag = Hmac::<Ripemd160>::mac(key, payload);
+    assert!(HmacRipemd160::new(key).chain_update(payload).verify(&ripemd_tag));
+
+    let dns: DnsName = "cyphernet.io".parse().unwrap();
+    let target = NetAddr::new(HostName::Dns(dns), 9735);
+    let socks_a = Socks5::with(target, true);
+    let socks_b = socks_a.clone();
+    assert_eq!(socks_a, socks_b);
+}

@@ -20,9 +20,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use std::collections::VecDeque;
-
-use cypher::{Digest, EcPk, Ecdh};
+use amplify::confined::{ConfinedDeque, U16MAX};
+use cypher::{ct_eq, zeroize_bytes, Digest, EcPk, Ecdh};
 
 use crate::cipher::{decrypt, encrypt, rekey, SharedSecret};
 use crate::error::{EncryptionError, NoiseError};
@@ -30,7 +29,7 @@ use crate::hkdf::{hkdf_2, hkdf_3};
 use crate::patterns::{HandshakePattern, Keyset, MessagePattern};
 use crate::{ChainingKey, HandshakeHash, NoiseNonce};
 
-pub(crate) const MAX_MSG_LEN: usize = 65535;
+pub(crate) const MAX_MSG_LEN: usize = U16MAX;
 const TAG_LEN: usize = 16;
 
 pub(crate) trait WithTruncated {
@@ -60,18 +59,45 @@ impl WithTruncated for SharedSecret {
 
 /// Noise `CipherState` object (Noise §5.1) managing an optional 32-byte `ChaChaPoly` symmetric key
 /// `k` and 64-bit nonce counter `n`.
-#[derive(Eq, PartialEq, Default)]
+///
+/// Key material is compared in constant time and automatically scrubbed from memory when rekeyed,
+/// replaced, or dropped.
+#[derive(Default)]
 pub struct CipherState {
     k: Option<SharedSecret>,
     n: NoiseNonce,
+}
+
+impl PartialEq for CipherState {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.k, &other.k) {
+            (Some(lhs), Some(rhs)) => ct_eq(lhs, rhs) && self.n == other.n,
+            (None, None) => self.n == other.n,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CipherState {}
+
+impl Drop for CipherState {
+    fn drop(&mut self) {
+        if let Some(k) = &mut self.k {
+            zeroize_bytes(k);
+        }
+    }
 }
 
 impl CipherState {
     /// Creates an unkeyed [`CipherState`] (`k = None`, `n = 0`).
     pub fn new() -> Self { CipherState { k: None, n: 0 } }
 
-    /// Sets the symmetric cipher key `k` to `key` and resets the nonce counter `n` to `0`.
+    /// Sets the symmetric cipher key `k` to `key` (zeroizing any prior key) and resets the nonce
+    /// counter `n` to `0`.
     pub fn initialize_key(&mut self, key: SharedSecret) {
+        if let Some(old) = &mut self.k {
+            zeroize_bytes(old);
+        }
         self.k = Some(key);
         self.n = 0;
     }
@@ -101,7 +127,7 @@ impl CipherState {
         if msg_len > MAX_MSG_LEN {
             return Err(EncryptionError::ExceedingMaxLength(msg_len));
         }
-        if let Some(k) = self.k {
+        if let Some(k) = &self.k {
             if self.n == u64::MAX {
                 return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
             }
@@ -129,7 +155,7 @@ impl CipherState {
         if ciphertext.len() > MAX_MSG_LEN {
             return Err(EncryptionError::ExceedingMaxLength(ciphertext.len()));
         }
-        if let Some(k) = self.k {
+        if let Some(k) = &self.k {
             if self.n == u64::MAX {
                 return Err(EncryptionError::ChaCha(chacha20poly1305::aead::Error));
             }
@@ -145,20 +171,22 @@ impl CipherState {
     }
 
     /// Replaces the current cipher key `k` with a one-way pseudorandomly derived key per Noise
-    /// §4.2 / §11.3 (`REKEY(k)`), leaving the nonce counter unchanged.
+    /// §4.2 / §11.3 (`REKEY(k)`), scrubbing the previous key and leaving the nonce counter
+    /// unchanged.
     ///
     /// # Panics
     ///
     /// Panics if the key was not initialized, i.e. `self.has_key() == false`.
     pub fn rekey(&mut self) {
-        let k = self.k.expect("rekeying un-initialized key is prohibited");
-        self.k = Some(rekey(k));
+        let k = self.k.as_mut().expect("rekeying un-initialized key is prohibited");
+        let next = rekey(k);
+        zeroize_bytes(k);
+        *k = next;
     }
 }
 
 /// Noise `SymmetricState` object (Noise §5.2) maintaining a [`CipherState`], chaining key `ck`,
 /// and transcript hash `h` during a handshake.
-#[derive(Eq, PartialEq)]
 pub struct SymmetricState<D: Digest> {
     cipher: CipherState,
     ck: ChainingKey<D>,
@@ -166,16 +194,31 @@ pub struct SymmetricState<D: Digest> {
     was_split: bool,
 }
 
+impl<D: Digest> PartialEq for SymmetricState<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cipher == other.cipher
+            && ct_eq(self.ck.as_ref(), other.ck.as_ref())
+            && self.h == other.h
+            && self.was_split == other.was_split
+    }
+}
+
+impl<D: Digest> Eq for SymmetricState<D> {}
+
+impl<D: Digest> Drop for SymmetricState<D> {
+    fn drop(&mut self) { zeroize_bytes(self.ck.as_mut()); }
+}
+
 impl<D: Digest> SymmetricState<D> {
     /// Initializes a [`SymmetricState`] from the ASCII `protocol_name` per Noise §5.2
     /// (`InitializeSymmetric`).
     pub fn with<const HASHLEN: usize>(protocol_name: String) -> Self {
-        debug_assert_eq!(HASHLEN, D::OUTPUT_LEN);
+        debug_assert_eq!(HASHLEN, D::DIGEST_SIZE);
         let len = protocol_name.len();
         let h = if len <= HASHLEN {
             let mut h = [0u8; HASHLEN];
             h[..len].copy_from_slice(protocol_name.as_bytes());
-            D::Output::try_from(&h).unwrap_or_else(|_| unreachable!())
+            D::output_from_slice(&h).unwrap_or_else(|| unreachable!())
         } else {
             D::digest(protocol_name.as_bytes())
         };
@@ -191,9 +234,12 @@ impl<D: Digest> SymmetricState<D> {
     /// Mixes `input_key_material` into the chaining key `ck` via HKDF and initializes the inner
     /// [`CipherState`] key (`MixKey`).
     pub fn mix_key(&mut self, input_key_material: impl AsRef<[u8]>) {
-        let (ck, temp_key) = hkdf_2::<D>(self.ck, input_key_material);
+        let (ck, mut temp_key) = hkdf_2::<D>(&self.ck, input_key_material);
+        zeroize_bytes(self.ck.as_mut());
         self.ck = ck;
-        self.cipher.initialize_key(SharedSecret::with_truncated(temp_key));
+        let truncated = SharedSecret::with_truncated(temp_key.as_ref());
+        zeroize_bytes(temp_key.as_mut());
+        self.cipher.initialize_key(truncated);
     }
 
     /// Mixes `data` into the handshake transcript hash `h = HASH(h || data)` (`MixHash`).
@@ -207,7 +253,8 @@ impl<D: Digest> SymmetricState<D> {
     #[allow(dead_code)]
     pub fn mix_key_and_hash(&mut self, input_key_material: impl AsRef<[u8]>) {
         // Sets ck, temp_h, temp_k = HKDF(ck, input_key_material, 3).
-        let (ck, temp_h, temp_k) = hkdf_3::<D>(self.ck, input_key_material);
+        let (ck, temp_h, mut temp_k) = hkdf_3::<D>(&self.ck, input_key_material);
+        zeroize_bytes(self.ck.as_mut());
         self.ck = ck;
 
         // Calls MixHash(temp_h).
@@ -215,7 +262,9 @@ impl<D: Digest> SymmetricState<D> {
 
         // If HASHLEN is 64, then truncates temp_k to 32 bytes.
         // Calls InitializeKey(temp_k).
-        self.cipher.initialize_key(SharedSecret::with_truncated(temp_k));
+        let truncated = SharedSecret::with_truncated(temp_k.as_ref());
+        zeroize_bytes(temp_k.as_mut());
+        self.cipher.initialize_key(truncated);
     }
 
     /// Returns the finalized handshake transcript hash `h` for channel binding.
@@ -265,11 +314,14 @@ impl<D: Digest> SymmetricState<D> {
     /// chaining key `ck` (`Split`).
     pub fn split(&mut self) -> (CipherState, CipherState) {
         // Sets temp_k1, temp_k2 = HKDF(ck, zerolen, 2).
-        let (temp_k1, temp_k2) = hkdf_2::<D>(self.ck, []);
+        let (mut temp_k1, mut temp_k2) = hkdf_2::<D>(&self.ck, []);
+        zeroize_bytes(self.ck.as_mut());
 
         // If HASHLEN is 64, then truncates temp_k1 and temp_k2 to 32 bytes.
-        let k1 = SharedSecret::with_truncated(temp_k1);
-        let k2 = SharedSecret::with_truncated(temp_k2);
+        let k1 = SharedSecret::with_truncated(temp_k1.as_ref());
+        let k2 = SharedSecret::with_truncated(temp_k2.as_ref());
+        zeroize_bytes(temp_k1.as_mut());
+        zeroize_bytes(temp_k2.as_mut());
 
         // Creates two new CipherState objects c1 and c2.
         let mut c1 = CipherState::new();
@@ -294,8 +346,8 @@ pub struct HandshakeState<E: Ecdh, D: Digest> {
     is_initiator: bool,
     keyset: Keyset<E>,
     handshake_pattern: HandshakePattern,
-    read_message_patterns: VecDeque<&'static [MessagePattern]>,
-    write_message_patterns: VecDeque<&'static [MessagePattern]>,
+    read_message_patterns: ConfinedDeque<&'static [MessagePattern], 0, 2>,
+    write_message_patterns: ConfinedDeque<&'static [MessagePattern], 0, 2>,
 }
 
 impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
@@ -336,7 +388,7 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
         prologue: &[u8],
         keyset: Keyset<E>,
     ) -> Self {
-        debug_assert_eq!(HASHLEN, D::OUTPUT_LEN);
+        debug_assert_eq!(HASHLEN, D::DIGEST_SIZE);
         let mut name_components = vec![s!("Noise")];
         let curve_name = match E::Pk::CURVE_NAME {
             "Curve25519" => "25519",
@@ -346,10 +398,17 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
                 unimplemented!("curve {unsupported} is not supported by the Noise library")
             }
         };
+        let hash_name = match D::NAME {
+            "SHA-256" => "SHA256",
+            "SHA-512" => "SHA512",
+            "BLAKE2s-256" => "BLAKE2s",
+            "BLAKE2b-512" => "BLAKE2b",
+            other => other,
+        };
         name_components.push(handshake_pattern.to_string());
         name_components.push(curve_name.to_owned());
         name_components.push("ChaChaPoly".to_owned());
-        name_components.push(D::DIGEST_NAME.to_owned());
+        name_components.push(hash_name.to_owned());
         let protocol_name = name_components.join("_");
 
         let mut state = SymmetricState::<D>::with::<HASHLEN>(protocol_name);
@@ -361,10 +420,12 @@ impl<E: Ecdh, D: Digest> HandshakeState<E, D> {
             }
         }
 
-        let write_message_patterns =
-            VecDeque::from_iter(handshake_pattern.message_patterns(is_initiator).iter().copied());
-        let read_message_patterns =
-            VecDeque::from_iter(handshake_pattern.message_patterns(!is_initiator).iter().copied());
+        let write_message_patterns = ConfinedDeque::from_iter_checked(
+            handshake_pattern.message_patterns(is_initiator).iter().copied(),
+        );
+        let read_message_patterns = ConfinedDeque::from_iter_checked(
+            handshake_pattern.message_patterns(!is_initiator).iter().copied(),
+        );
 
         Self {
             handshake_pattern,
@@ -622,14 +683,14 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
     /// (`is_initiator == true`) or responder (`is_initiator == false`), mixing in `prologue` and
     /// any pre-message keys from `keyset`.
     ///
-    /// `HASHLEN` must equal `D::OUTPUT_LEN` (`32` or `64`).
+    /// `HASHLEN` must equal `D::DIGEST_SIZE` (`32` or `64`).
     pub fn initialize<const HASHLEN: usize>(
         handshake_pattern: HandshakePattern,
         is_initiator: bool,
         prologue: &[u8],
         keyset: Keyset<E>,
     ) -> Self {
-        debug_assert_eq!(HASHLEN, D::OUTPUT_LEN);
+        debug_assert_eq!(HASHLEN, D::DIGEST_SIZE);
 
         let handshake = HandshakeState::initialize::<HASHLEN>(
             handshake_pattern,
@@ -666,7 +727,9 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
         // Moving the handshake out lets each `?` discard it on failure (Noise §5).
         let (mut handshake, read_payload) = match std::mem::replace(self, Self::Failed) {
             Self::AwaitWrite(handshake) => {
-                debug_assert!(input.is_empty());
+                if !input.is_empty() {
+                    return Err(NoiseError::UnexpectedInput(input.len()));
+                }
                 (handshake, vec![])
             }
             Self::Handshake(mut handshake) => {
@@ -680,7 +743,9 @@ impl<E: Ecdh, D: Digest> NoiseState<E, D> {
             Self::Failed => return Err(NoiseError::HandshakeFailed),
         };
         let output = if handshake.write_message_patterns.is_empty() {
-            debug_assert!(payload.is_empty());
+            if !payload.is_empty() {
+                return Err(NoiseError::PayloadNotAllowed);
+            }
             vec![]
         } else {
             handshake.write_message(payload)?
@@ -833,5 +898,22 @@ mod test {
             let bob_sent_static = responder == OneWayPattern::Xmitted;
             assert_eq!(alice.get_remote_static_key(), bob_sent_static.then_some(bob_pk));
         }
+    }
+
+    #[test]
+    fn unexpected_input_or_disallowed_payload_fails_handshake_cleanly() {
+        let mut initiator = nn(true);
+        assert_eq!(initiator.advance(&[0x01, 0x02]), Err(NoiseError::UnexpectedInput(2)));
+        assert!(matches!(initiator, NoiseState::Failed));
+        assert_eq!(initiator.advance(&[]), Err(NoiseError::HandshakeFailed));
+
+        let (mut initiator, mut responder) = (nn(true), nn(false));
+        let act1 = initiator.advance(&[]).unwrap();
+        let act2 = responder.advance(&act1).unwrap();
+        assert_eq!(
+            initiator.advance_with_payload(&act2, b"unexpected-trailing-payload"),
+            Err(NoiseError::PayloadNotAllowed)
+        );
+        assert!(matches!(initiator, NoiseState::Failed));
     }
 }

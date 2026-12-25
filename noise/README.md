@@ -27,7 +27,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.69
+Compiler: 1.100.0
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:
@@ -74,9 +74,8 @@ The library currently **does not** provide:
 | --- | --- |
 | `x25519` | Enables Curve25519 ECDH and key generation in `cyphergraphy` |
 | `secp256k1` | Enables Secp256k1 support and key generation in `cyphergraphy` |
-| `sha2` | Enables SHA-2 (`Sha256`) digest support in `cyphergraphy` |
-| `sha3` | Enables SHA-3 feature in `cyphergraphy` |
-| `blake3` | Enables BLAKE3 feature in `cyphergraphy` |
+| `sha2` | Enables SHA-2 (`Sha256`) digest support in `cyphergraphy` via `cypherhash` |
+| `ripemd` | Enables `Ripemd160` digest support in `cyphergraphy` via `cypherhash` |
 
 
 ## Usage

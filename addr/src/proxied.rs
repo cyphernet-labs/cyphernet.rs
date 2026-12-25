@@ -22,9 +22,9 @@
 
 use std::net::{IpAddr, ToSocketAddrs};
 
-#[cfg(feature = "dns")]
-use crate::InetHost;
 use crate::{Addr, Host, HostName, NetAddr};
+#[cfg(feature = "dns")]
+use crate::{DnsName, InetHost};
 
 /// A hack to apply feature gates to the generic defaults
 #[cfg(feature = "dns")]
@@ -40,6 +40,7 @@ pub enum ProxiedHost<P: ToSocketAddrs + Addr = DefaultAddr> {
     /// Clearnet IP or DNS host accessed directly without a proxy.
     #[cfg(feature = "dns")]
     #[from]
+    #[from(DnsName)]
     #[from(IpAddr)]
     #[from(std::net::Ipv4Addr)]
     #[from(std::net::Ipv6Addr)]
@@ -55,9 +56,9 @@ pub enum ProxiedHost<P: ToSocketAddrs + Addr = DefaultAddr> {
     /// IP address accessed through proxy `P`.
     Ip(IpAddr, P),
 
-    /// DNS domain name accessed through proxy `P`.
+    /// Validated DNS domain name accessed through proxy `P`.
     #[cfg(feature = "dns")]
-    Dns(String, P),
+    Dns(DnsName, P),
 
     /// Tor v3 `.onion` address accessed through proxy `P`.
     #[cfg(feature = "tor")]

@@ -90,7 +90,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.69
+Compiler: 1.100.0
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:

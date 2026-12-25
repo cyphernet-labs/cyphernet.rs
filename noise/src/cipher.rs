@@ -22,6 +22,7 @@
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
+use cypher::zeroize_bytes;
 
 use crate::error::EncryptionError;
 use crate::NoiseNonce;
@@ -45,7 +46,7 @@ fn _cypher(key: &[u8]) -> ChaCha20Poly1305 {
 ///
 /// Returns the encrypted msg.
 pub(crate) fn encrypt(
-    key: SharedSecret,
+    key: &SharedSecret,
     nonce: NoiseNonce,
     associated_data: &[u8],
     plaintext: &[u8],
@@ -63,7 +64,7 @@ pub(crate) fn encrypt(
 ///
 /// Returns the decrypted msg.
 pub(crate) fn decrypt(
-    key: SharedSecret,
+    key: &SharedSecret,
     nonce: NoiseNonce,
     associated_data: &[u8],
     ciphertext: &[u8],
@@ -75,16 +76,16 @@ pub(crate) fn decrypt(
     _cypher(key.as_ref()).decrypt(&_nonce(nonce), payload).map_err(EncryptionError::from)
 }
 
-pub(crate) fn rekey(k: SharedSecret) -> SharedSecret {
+pub(crate) fn rekey(k: &SharedSecret) -> SharedSecret {
     // Returns a new 32-byte cipher key as a pseudorandom function of k. If this function is not
     // specifically defined for some set of cipher functions, then it defaults to returning the
-    // first 32 bytes from ENCRYPT(k, maxnonce, zerolen, zeros), where maxnonce equals 264-1,
+    // first 32 bytes from ENCRYPT(k, maxnonce, zerolen, zeros), where maxnonce equals 2^64-1,
     // zerolen is a zero-length byte sequence, and zeros is a sequence of 32 bytes filled with
     // zeros.
-
-    let key = encrypt(k, u64::MAX, &[], &[0u8; 32]).expect("error re-keying");
+    let mut key_stream = encrypt(k, u64::MAX, &[], &[0u8; 32]).expect("error re-keying");
     let mut buf = [0u8; 32];
-    buf.copy_from_slice(&key[..32]);
+    buf.copy_from_slice(&key_stream[..32]);
+    zeroize_bytes(&mut key_stream);
     buf
 }
 
@@ -135,17 +136,17 @@ mod test {
             "eead9d67890cbb22392336fea1851f38",
         ))
         .unwrap();
-        assert_eq!(encrypt(key, nonce, &aad, plaintext.as_bytes()).unwrap(), ciphertext_and_tag);
-        assert_eq!(decrypt(key, nonce, &aad, &ciphertext_and_tag).unwrap(), plaintext.as_bytes());
+        assert_eq!(encrypt(&key, nonce, &aad, plaintext.as_bytes()).unwrap(), ciphertext_and_tag);
+        assert_eq!(decrypt(&key, nonce, &aad, &ciphertext_and_tag).unwrap(), plaintext.as_bytes());
     }
 
     #[test]
     fn chachapoly_empty_message() {
         let key: SharedSecret = core::array::from_fn(|i| i as u8);
         // Known deterministic vector for k = [0..32], n = 0, ad = b"", pt = b""
-        let empty_ct = encrypt(key, 0, &[], &[]).unwrap();
+        let empty_ct = encrypt(&key, 0, &[], &[]).unwrap();
         assert_eq!(empty_ct, Vec::<u8>::from_hex("10324f800a160bd9a1794255be7ec29d").unwrap());
-        assert!(decrypt(key, 0, &[], &empty_ct).unwrap().is_empty());
+        assert!(decrypt(&key, 0, &[], &empty_ct).unwrap().is_empty());
     }
 
     #[test]
@@ -154,52 +155,55 @@ mod test {
         let nonce = 7;
         let aad = b"associated-data";
         let plaintext = b"authenticated payload";
-        let ct = encrypt(key, nonce, aad, plaintext).unwrap();
+        let ct = encrypt(&key, nonce, aad, plaintext).unwrap();
 
         // Wrong key
         let mut wrong_key = key;
         wrong_key[0] ^= 1;
-        assert!(matches!(decrypt(wrong_key, nonce, aad, &ct), Err(EncryptionError::ChaCha(_))));
+        assert!(matches!(decrypt(&wrong_key, nonce, aad, &ct), Err(EncryptionError::ChaCha(_))));
 
         // Wrong nonce
-        assert!(matches!(decrypt(key, nonce + 1, aad, &ct), Err(EncryptionError::ChaCha(_))));
+        assert!(matches!(decrypt(&key, nonce + 1, aad, &ct), Err(EncryptionError::ChaCha(_))));
 
         // Wrong or empty AD
         assert!(matches!(
-            decrypt(key, nonce, b"associated-datb", &ct),
+            decrypt(&key, nonce, b"associated-datb", &ct),
             Err(EncryptionError::ChaCha(_))
         ));
-        assert!(matches!(decrypt(key, nonce, &[], &ct), Err(EncryptionError::ChaCha(_))));
+        assert!(matches!(decrypt(&key, nonce, &[], &ct), Err(EncryptionError::ChaCha(_))));
 
         // 1-bit flip in ciphertext body and in 16-byte Poly1305 tag
         for idx in [0, plaintext.len() / 2, plaintext.len() - 1, plaintext.len(), ct.len() - 1] {
             let mut tampered = ct.clone();
             tampered[idx] ^= 0x80;
-            assert!(matches!(decrypt(key, nonce, aad, &tampered), Err(EncryptionError::ChaCha(_))));
+            assert!(matches!(
+                decrypt(&key, nonce, aad, &tampered),
+                Err(EncryptionError::ChaCha(_))
+            ));
         }
 
         // Truncated ciphertexts (including shorter than 16-byte tag) and trailing byte
         for len in [0, 1, 15, ct.len() - 1] {
             assert!(matches!(
-                decrypt(key, nonce, aad, &ct[..len]),
+                decrypt(&key, nonce, aad, &ct[..len]),
                 Err(EncryptionError::ChaCha(_))
             ));
         }
         let mut extended = ct;
         extended.push(0);
-        assert!(matches!(decrypt(key, nonce, aad, &extended), Err(EncryptionError::ChaCha(_))));
+        assert!(matches!(decrypt(&key, nonce, aad, &extended), Err(EncryptionError::ChaCha(_))));
     }
 
     #[test]
     fn rekey_truncates_aead_tag_to_32_bytes() {
         let k = [0x42; 32];
-        let full = encrypt(k, u64::MAX, &[], &[0u8; 32]).unwrap();
+        let full = encrypt(&k, u64::MAX, &[], &[0u8; 32]).unwrap();
         assert_eq!(full.len(), 48);
-        let k1 = rekey(k);
+        let k1 = rekey(&k);
         assert_eq!(k1, full[..32]);
         assert_ne!(k1, k);
-        assert_eq!(rekey(k), k1);
-        let k2 = rekey(k1);
+        assert_eq!(rekey(&k), k1);
+        let k2 = rekey(&k1);
         assert_ne!(k2, k1);
         assert_ne!(k2, k);
     }

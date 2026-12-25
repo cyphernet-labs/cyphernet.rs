@@ -20,10 +20,140 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+#[cfg(feature = "dns")]
+use std::borrow::Borrow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "dns")]
+use std::ops::Deref;
 use std::str::FromStr;
 
+#[cfg(feature = "dns")]
+use amplify::ascii::{AsciiError, AsciiGraphic};
+#[cfg(feature = "dns")]
+use amplify::confined::{self, ConfinedAsciiError, NonEmptyAscii, U8MAX};
+use amplify::stringly::{impl_into_stringly_standard, impl_try_from_stringly_standard};
+
 use crate::{AddrParseError, Host, Localhost};
+
+/// Errors occurring when validating a [`DnsName`].
+#[cfg(feature = "dns")]
+#[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
+#[display(doc_comments)]
+pub enum InvalidDnsName {
+    /// DNS host name cannot be empty.
+    Empty,
+
+    /// DNS host name length {0} exceeds the 255-octet wire limit.
+    TooLong(usize),
+
+    /// DNS host name contains non-ASCII or non-graphic character: {0}
+    #[from]
+    Ascii(AsciiError),
+
+    /// DNS host name `{0}` contains invalid characters or malformed labels (RFC 952 / RFC 1123).
+    Malformed(String),
+}
+
+#[cfg(feature = "dns")]
+impl From<ConfinedAsciiError> for InvalidDnsName {
+    fn from(err: ConfinedAsciiError) -> Self {
+        match err {
+            ConfinedAsciiError::Ascii(e) => Self::Ascii(e),
+            ConfinedAsciiError::Confinement(confined::Error::Undersize { .. }) => Self::Empty,
+            ConfinedAsciiError::Confinement(confined::Error::Oversize { len, .. })
+            | ConfinedAsciiError::Confinement(confined::Error::CapacityExceeded { len }) => {
+                Self::TooLong(len)
+            }
+            ConfinedAsciiError::Confinement(other) => Self::Malformed(other.to_string()),
+        }
+    }
+}
+
+/// Validated RFC 952 / RFC 1123 DNS host name confined to `1..=255` graphic ASCII bytes.
+///
+/// Enforces non-empty dot-separated labels composed exclusively of ASCII alphanumeric characters
+/// and internal hyphens (`[A-Za-z0-9-]`), preventing empty names, oversized SOCKS5/DNS frames, and
+/// control/delimiter injection.
+#[cfg(feature = "dns")]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Display)]
+#[display(inner)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(into = "String", try_from = "amplify::serde::DeserBorrowStr")
+)]
+pub struct DnsName(NonEmptyAscii<U8MAX, AsciiGraphic>);
+
+#[cfg(feature = "dns")]
+impl DnsName {
+    /// Returns the validated DNS name as a `&str` slice.
+    pub fn as_str(&self) -> &str { self.0.as_str() }
+
+    /// Returns the DNS name length in bytes as `u8` (guaranteed `1..=255` by confinement).
+    pub fn len_u8(&self) -> u8 { self.0.len_u8() }
+
+    /// Returns a reference to the underlying confined ASCII string.
+    pub fn as_confined(&self) -> &NonEmptyAscii<U8MAX, AsciiGraphic> { &self.0 }
+
+    /// Unwraps and returns the underlying confined ASCII string.
+    pub fn into_confined(self) -> NonEmptyAscii<U8MAX, AsciiGraphic> { self.0 }
+}
+
+#[cfg(feature = "dns")]
+impl Deref for DnsName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target { self.as_str() }
+}
+
+#[cfg(feature = "dns")]
+impl AsRef<str> for DnsName {
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+
+#[cfg(feature = "dns")]
+impl Borrow<str> for DnsName {
+    fn borrow(&self) -> &str { self.as_str() }
+}
+
+#[cfg(feature = "dns")]
+impl PartialEq<str> for DnsName {
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+
+#[cfg(feature = "dns")]
+impl PartialEq<&str> for DnsName {
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+
+#[cfg(feature = "dns")]
+impl Host for DnsName {
+    fn requires_proxy(&self) -> bool { false }
+}
+
+#[cfg(feature = "dns")]
+impl FromStr for DnsName {
+    type Err = InvalidDnsName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let ascii = NonEmptyAscii::<U8MAX, AsciiGraphic>::try_from_str(s)?;
+        let valid_labels = ascii.as_str().split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !valid_labels {
+            return Err(InvalidDnsName::Malformed(s.to_owned()));
+        }
+        Ok(Self(ascii))
+    }
+}
+
+#[cfg(feature = "dns")]
+impl_try_from_stringly_standard!(DnsName);
+#[cfg(feature = "dns")]
+impl_into_stringly_standard!(DnsName);
 
 /// An Internet host name which can be resolved by standard OS means (and thus
 /// accepted by `std::net` methods via use of [`std::net::ToSocketAddrs`] trait,
@@ -39,8 +169,9 @@ pub enum InetHost {
     #[from(Ipv6Addr)]
     Ip(IpAddr),
 
-    /// DNS-based name.
-    Dns(String),
+    /// Validated DNS-based host name.
+    #[from]
+    Dns(DnsName),
 }
 
 #[cfg(feature = "dns")]
@@ -60,11 +191,15 @@ impl FromStr for InetHost {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match IpAddr::from_str(s) {
             Ok(addr) => Ok(Self::Ip(addr)),
-            // TODO: Check charset and format of a DNS name
-            Err(_) => Ok(Self::Dns(s.to_owned())),
+            Err(_) => DnsName::from_str(s).map(Self::Dns).map_err(AddrParseError::from),
         }
     }
 }
+
+#[cfg(feature = "dns")]
+impl_try_from_stringly_standard!(InetHost);
+#[cfg(feature = "dns")]
+impl_into_stringly_standard!(InetHost);
 
 /// A host name covers multiple types which are not necessarily resolved by an
 /// OS and may require additional name resolvers (like via SOCKS5 etc). The type
@@ -81,9 +216,10 @@ pub enum HostName {
     #[from(Ipv6Addr)]
     Ip(IpAddr),
 
-    /// Domain Name System (DNS) host name.
+    /// Validated Domain Name System (DNS) host name.
     #[cfg(feature = "dns")]
-    Dns(String),
+    #[from]
+    Dns(DnsName),
 
     /// Tor v3 `.onion` hidden service address.
     #[cfg(feature = "tor")]
@@ -148,7 +284,7 @@ impl FromStr for HostName {
         // TODO: Support Nym
         #[cfg(feature = "dns")]
         {
-            Ok(Self::Dns(s.to_owned()))
+            DnsName::from_str(s).map(Self::Dns).map_err(AddrParseError::from)
         }
         #[cfg(not(feature = "dns"))]
         {
@@ -156,3 +292,6 @@ impl FromStr for HostName {
         }
     }
 }
+
+impl_try_from_stringly_standard!(HostName);
+impl_into_stringly_standard!(HostName);

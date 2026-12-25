@@ -41,9 +41,9 @@ cryptographic backend crates through a small set of core traits:
     `PrivateKey`, `Signature`), including DID `did:key` Multibase/Multicodec
     human-readable encoding and optional PEM/DER support.
 - **Cryptographic digests**
-  - `Digest`, `Digest32`, `Digest64`, `KeyedDigest`, and `HmacDigest` traits.
-  - Generic RFC 2104 `Hmac<D>` construction over any `Digest` engine.
-  - `Sha256` implementation (behind the `sha2` feature).
+  - `Digest`, `Digest20`, `Digest32`, `Digest64`, `KeyedDigest`, and `HmacDigest` traits.
+  - Generic RFC 2104 `Hmac<D>` construction over any `Digest` engine with constant-time tag verification and redacted debug formatting.
+  - `Sha256`, `Ripemd160`, `HmacSha256`, and `HmacRipemd160` backed by `cypherhash` (behind the `sha2` and `ripemd` features).
 - **Parameterized formatting**
   - `display::Encoding` and `display::MultiDisplay` for rendering keys,
     signatures, and certificates in Base16 (hex), Base32, Base58, Base64, or
@@ -64,9 +64,9 @@ dependency footprint minimal.
 | `secp256k1` | Pulls in `secp256k1` support |
 | `keygen_secp256k1` | Enables random key generation with `secp256k1` |
 | `bip340` | Enables `secp256k1` BIP340 Schnorr feature gate |
-| `sha2` | Enables `Sha256` implementation of `Digest` |
-| `sha3` | Enables optional `sha3` dependency |
-| `blake3` | Enables optional `blake3` dependency |
+| `cypherhash` | Enables the pure-Rust `cypherhash` digest backend |
+| `sha2` | Enables `Sha256` and `HmacSha256` implementations via `cypherhash` |
+| `ripemd` | Enables `Ripemd160` and `HmacRipemd160` implementations via `cypherhash` |
 | `multibase` | Enables Base32, Base58, Base64, Multibase, and `did:key`-style `Display`/`FromStr` on Ed25519 types |
 | `pem` | Enables PEM and DER encoding/decoding on `ed25519::{PublicKey, PrivateKey}` |
 | `serde` | Enables `serde` `Serialize`/`Deserialize` implementations |
@@ -108,7 +108,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.69
+Compiler: 1.100.0
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:

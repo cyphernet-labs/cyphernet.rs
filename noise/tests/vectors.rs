@@ -72,13 +72,12 @@ impl Ecdh for DeterministicX25519 {
 struct Sha512Digest(Sha512);
 
 impl Digest for Sha512Digest {
-    const DIGEST_NAME: &'static str = "SHA512";
-    const OUTPUT_LEN: usize = 64;
-    const BLOCK_LEN: usize = 128;
+    const NAME: &'static str = "SHA512";
     type Output = [u8; 64];
+    type Block = [u8; 128];
 
     fn new() -> Self { Self(Sha512::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 
@@ -86,13 +85,12 @@ impl Digest for Sha512Digest {
 struct Blake2sDigest(Blake2s256);
 
 impl Digest for Blake2sDigest {
-    const DIGEST_NAME: &'static str = "BLAKE2s";
-    const OUTPUT_LEN: usize = 32;
-    const BLOCK_LEN: usize = 64;
+    const NAME: &'static str = "BLAKE2s";
     type Output = [u8; 32];
+    type Block = [u8; 64];
 
     fn new() -> Self { Self(Blake2s256::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 
@@ -100,13 +98,12 @@ impl Digest for Blake2sDigest {
 struct Blake2bDigest(Blake2b512);
 
 impl Digest for Blake2bDigest {
-    const DIGEST_NAME: &'static str = "BLAKE2b";
-    const OUTPUT_LEN: usize = 64;
-    const BLOCK_LEN: usize = 128;
+    const NAME: &'static str = "BLAKE2b";
     type Output = [u8; 64];
+    type Block = [u8; 128];
 
     fn new() -> Self { Self(Blake2b512::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 

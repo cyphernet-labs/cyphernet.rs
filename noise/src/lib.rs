@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Pure-Rust SANS-IO implementation of the [Noise Protocol Framework]
@@ -48,9 +49,8 @@
 //!
 //! - `x25519`: enables X25519 ECDH and key generation in `cyphergraphy`.
 //! - `secp256k1`: enables Secp256k1 support and key generation in `cyphergraphy`.
-//! - `sha2`: enables SHA-2 (`Sha256`) digest support in `cyphergraphy`.
-//! - `sha3`: enables SHA-3 digest feature in `cyphergraphy`.
-//! - `blake3`: enables BLAKE3 digest feature in `cyphergraphy`.
+//! - `sha2`: enables SHA-2 (`Sha256`) digest support in `cyphergraphy` via `cypherhash`.
+//! - `ripemd`: enables `Ripemd160` digest support in `cyphergraphy` via `cypherhash`.
 //!
 //! ## Example
 //!

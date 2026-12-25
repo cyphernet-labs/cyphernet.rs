@@ -137,6 +137,7 @@ impl NetAddr<HostName> {
             HostName::Ip(ip) => NetAddr::new(InetHost::Ip(*ip), self.port),
             #[cfg(feature = "dns")]
             HostName::Dns(domain) => NetAddr::new(InetHost::Dns(domain.clone()), self.port),
+            #[allow(unreachable_patterns)]
             _ => proxy_addr,
         }
     }

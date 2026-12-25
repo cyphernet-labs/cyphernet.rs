@@ -25,27 +25,51 @@
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+use amplify::ascii::AsciiGraphic;
+use amplify::confined::{ConfinedBlob, NonEmptyAscii, U8MAX};
+use amplify::num::u3;
+use amplify::stringly::{impl_into_stringly_standard, impl_try_from_stringly_standard};
+use amplify::{Bytes, Bytes32};
 use base32;
 
 const SUFFIX_I2P: &str = ".i2p";
 const SUFFIX_I2P_ALT: &str = ".i2p.alt";
 
-/// Checks if the given string ends with a valid I2P address suffix,
+/// Checks if the given string ends with a valid I2P address suffix (case-insensitively),
 /// and thus could be considered for parsing as an I2P address.
-pub fn ends_with_suffix(s: &str) -> bool { s.ends_with(SUFFIX_I2P) || s.ends_with(SUFFIX_I2P_ALT) }
+pub fn ends_with_suffix(s: &str) -> bool {
+    let tail = if s.len() > SUFFIX_I2P_ALT.len() {
+        let start = s.len() - SUFFIX_I2P_ALT.len();
+        if s.is_char_boundary(start) {
+            &s[start..]
+        } else {
+            return false;
+        }
+    } else {
+        s
+    };
+    tail.eq_ignore_ascii_case(SUFFIX_I2P_ALT)
+        || (tail.len() >= SUFFIX_I2P.len()
+            && s.is_char_boundary(s.len() - SUFFIX_I2P.len())
+            && s[s.len() - SUFFIX_I2P.len()..].eq_ignore_ascii_case(SUFFIX_I2P))
+}
 
 const SUFFIX_B32_I2P: &str = ".b32.i2p";
 const SUFFIX_B32_I2P_ALT: &str = ".b32.i2p.alt";
 
 const ALPHABET: base32::Alphabet = base32::Alphabet::RFC4648 { padding: false };
 
-const B32_LEN_BYTES: usize = 32;
+/// Byte length of a standard I2P Base32 SHA-256 destination digest.
+pub const B32_LEN_BYTES: usize = 32;
 const B32_LEN_CHARS: usize = 52;
 
-const EXT_B32_CHECKSUM_BYTES: usize = 3;
+/// Byte length of the header/checksum prefix in an extended Base32 I2P address.
+pub const EXT_B32_CHECKSUM_BYTES: usize = 3;
+/// Maximum public-key payload length in bytes in an extended Base32 I2P address
+/// (`RSA_SHA512_4096`).
+pub const EXT_B32_MAX_PAYLOAD_BYTES: usize = 512;
 const EXT_B32_MIN_LEN_BYTES: usize = B32_LEN_BYTES + EXT_B32_CHECKSUM_BYTES;
 const EXT_B32_MIN_LEN_CHARS: usize = 56;
-const EXT_B32_FLAGS_MASK: u8 = 0b0000_0111;
 const EXT_B32_FLAG_TWO_BYTE_SIGTYPE: u8 = 0b0000_0001;
 
 const fn crc32(bytes: &[u8]) -> u32 {
@@ -84,8 +108,10 @@ const fn sigtype_pubkey_len(sigtype: u8) -> Option<usize> {
 
 fn verify_ext_b32_checksum(checksum: [u8; EXT_B32_CHECKSUM_BYTES], payload: &[u8]) -> bool {
     let crc = crc32(payload).to_le_bytes();
-    let flags = checksum[0] ^ crc[0];
-    if flags & !EXT_B32_FLAGS_MASK != 0 || flags & EXT_B32_FLAG_TWO_BYTE_SIGTYPE != 0 {
+    let Ok(flags) = u3::try_from(checksum[0] ^ crc[0]) else {
+        return false;
+    };
+    if flags.to_u8() & EXT_B32_FLAG_TWO_BYTE_SIGTYPE != 0 {
         return false;
     }
     let pubkey_sigtype = checksum[1] ^ crc[1];
@@ -96,54 +122,57 @@ fn verify_ext_b32_checksum(checksum: [u8; EXT_B32_CHECKSUM_BYTES], payload: &[u8
     sigtype_pubkey_len(blinded_sigtype).is_some() && payload.len() == expected_len
 }
 
-/// An I2P address, with support for [Base32 Names] and the [.i2p.alt Domain].
+fn is_valid_i2p_name_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// An I2P address, with support for [Base32 Names], [Naming Rules], and the [.i2p.alt Domain].
 ///
-/// The main purpose of this implementation is to reliably detect I2P addresses,
-/// and differentiate them from other types of addresses, such as Tor onion
-/// addresses or regular domain names. It is not intended to be fully compliant
-/// with I2P. The following limitations are known:
-///
-///   1. Base64 names are not parsed/validated. In particular, this implementation does not check
-///      whether their length is within bounds (between 516 and 616 bytes).
-///   2. [Naming Rules] are not checked. In particular, this implementation does not exclude
-///      malformed names, such as those containing "..".
-///
-/// If these limitations are addressed in the future, some invalid addresses
-/// might not be accepted in future versions.
+/// The main purpose of this implementation is to reliably detect and validate I2P addresses,
+/// differentiating them from other types of addresses, such as Tor onion addresses or regular
+/// domain names. Note that legacy raw Base64 destination strings (`516..=616` chars without an
+/// `.i2p` suffix) are not parsed as [`I2pAddr`].
 ///
 /// [.i2p.alt Domain]: https://i2p.net/docs/overview/naming/#i2palt-domain
 /// [Base32 Names]: https://i2p.net/docs/overview/naming/#base32-names
 /// [Naming Rules]: https://i2p.net/docs/overview/naming/#naming-rules
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(into = "String", try_from = "amplify::serde::DeserBorrowStr")
+)]
 pub enum I2pAddr {
     /// Standard 52-character Base32 I2P destination address (`*.b32.i2p` or `*.b32.i2p.alt`).
     Base32 {
         /// 32-byte SHA-256 digest of the I2P destination.
-        digest: [u8; B32_LEN_BYTES],
+        digest: Bytes32,
         /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
     /// Extended Base32 I2P address (`*.b32.i2p` or `*.b32.i2p.alt` with >= 56 Base32 characters).
     ExtendedBase32 {
         /// 3-byte header/checksum prefix of the extended Base32 address.
-        checksum: [u8; EXT_B32_CHECKSUM_BYTES],
-        /// Remaining decoded bytes of the extended Base32 address payload.
-        payload: Vec<u8>,
+        checksum: Bytes<EXT_B32_CHECKSUM_BYTES>,
+        /// Confined (`32..=512` byte) decoded public-key payload of the extended Base32 address.
+        payload: ConfinedBlob<B32_LEN_BYTES, EXT_B32_MAX_PAYLOAD_BYTES>,
         /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
     /// Human-readable I2P address book name (`*.i2p` or `*.i2p.alt`).
     Name {
-        /// Host label preceding `.i2p` or `.i2p.alt`.
-        name: String,
+        /// Validated lowercase ASCII host prefix preceding `.i2p` or `.i2p.alt`.
+        name: NonEmptyAscii<U8MAX, AsciiGraphic>,
         /// Whether the address uses the RFC 9476 `.i2p.alt` domain suffix.
         alt: bool,
     },
 }
 
 /// Errors occurring when parsing an [`I2pAddr`] from a string.
-#[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
+#[derive(Clone, Eq, PartialEq, Debug, Display, Error)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[display(doc_comments)]
 #[non_exhaustive]
@@ -159,6 +188,9 @@ pub enum I2pAddrParseError {
 
     /// I2P address {0} has an invalid checksum.
     InvalidChecksum(String),
+
+    /// I2P address book name {0} violates I2P naming rules.
+    InvalidName(String),
 }
 
 impl I2pAddr {
@@ -175,20 +207,35 @@ impl I2pAddr {
         } else if !base32::encode(ALPHABET, &decoded).eq_ignore_ascii_case(stripped) {
             // The decoder accepts embedded padding and discards unused bits (RFC 4648 §3.5).
             Err(I2pAddrParseError::InvalidBase32(stripped.to_owned()))
-        } else if let Ok(digest) = decoded.as_slice().try_into() {
+        } else if let Ok(digest) = Bytes32::from_slice(&decoded) {
             Ok(Self::Base32 { digest, alt })
         } else {
             let (checksum, payload) = decoded.split_at(EXT_B32_CHECKSUM_BYTES);
-            let checksum = checksum.try_into().expect("split_at yields a fixed-size header");
-            if !verify_ext_b32_checksum(checksum, payload) {
+            let checksum = Bytes::<EXT_B32_CHECKSUM_BYTES>::from_slice_checked(checksum);
+            if !verify_ext_b32_checksum(checksum.to_byte_array(), payload) {
                 return Err(I2pAddrParseError::InvalidChecksum(stripped.to_owned()));
             }
+            let payload = ConfinedBlob::try_from_slice(payload)
+                .map_err(|_| I2pAddrParseError::InvalidLen(stripped.to_owned()))?;
             Ok(Self::ExtendedBase32 {
                 checksum,
-                payload: payload.to_vec(),
+                payload,
                 alt,
             })
         }
+    }
+
+    fn try_from_name(stripped: &str, full: &str, alt: bool) -> Result<Self, I2pAddrParseError> {
+        if full.len() > U8MAX {
+            return Err(I2pAddrParseError::InvalidLen(full.to_owned()));
+        }
+        if stripped.is_empty() || !stripped.split('.').all(is_valid_i2p_name_label) {
+            return Err(I2pAddrParseError::InvalidName(full.to_owned()));
+        }
+        let lower = stripped.to_ascii_lowercase();
+        let name = NonEmptyAscii::<U8MAX, AsciiGraphic>::try_from_str(&lower)
+            .map_err(|_| I2pAddrParseError::InvalidName(full.to_owned()))?;
+        Ok(Self::Name { name, alt })
     }
 
     fn prefix(&self) -> String {
@@ -200,7 +247,7 @@ impl I2pAddr {
                 checksum, payload, ..
             } => base32::encode(ALPHABET, &[checksum.as_slice(), payload.as_slice()].concat())
                 .to_lowercase(),
-            Self::Name { name, .. } => name.clone(),
+            Self::Name { name, .. } => name.as_str().to_owned(),
         }
     }
 
@@ -228,20 +275,23 @@ impl FromStr for I2pAddr {
     type Err = I2pAddrParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(stripped) = s.strip_suffix(SUFFIX_B32_I2P) {
+        fn strip_ascii_suffix_ignore_case<'a>(input: &'a str, suffix: &str) -> Option<&'a str> {
+            let split = input.len().checked_sub(suffix.len())?;
+            if input.is_char_boundary(split) && input[split..].eq_ignore_ascii_case(suffix) {
+                Some(&input[..split])
+            } else {
+                None
+            }
+        }
+
+        if let Some(stripped) = strip_ascii_suffix_ignore_case(s, SUFFIX_B32_I2P) {
             Self::try_from_b32(stripped, false)
-        } else if let Some(stripped) = s.strip_suffix(SUFFIX_B32_I2P_ALT) {
+        } else if let Some(stripped) = strip_ascii_suffix_ignore_case(s, SUFFIX_B32_I2P_ALT) {
             Self::try_from_b32(stripped, true)
-        } else if let Some(stripped) = s.strip_suffix(SUFFIX_I2P) {
-            Ok(Self::Name {
-                name: stripped.to_owned(),
-                alt: false,
-            })
-        } else if let Some(stripped) = s.strip_suffix(SUFFIX_I2P_ALT) {
-            Ok(Self::Name {
-                name: stripped.to_owned(),
-                alt: true,
-            })
+        } else if let Some(stripped) = strip_ascii_suffix_ignore_case(s, SUFFIX_I2P) {
+            Self::try_from_name(stripped, s, false)
+        } else if let Some(stripped) = strip_ascii_suffix_ignore_case(s, SUFFIX_I2P_ALT) {
+            Self::try_from_name(stripped, s, true)
         } else {
             Err(I2pAddrParseError::NoSuffix(s.to_owned()))
         }
@@ -254,15 +304,8 @@ impl Display for I2pAddr {
     }
 }
 
-impl From<I2pAddr> for String {
-    fn from(addr: I2pAddr) -> Self { addr.to_string() }
-}
-
-impl TryFrom<String> for I2pAddr {
-    type Error = I2pAddrParseError;
-
-    fn try_from(s: String) -> Result<Self, Self::Error> { Self::from_str(&s) }
-}
+impl_try_from_stringly_standard!(I2pAddr);
+impl_into_stringly_standard!(I2pAddr);
 
 #[cfg(test)]
 mod test {
@@ -275,23 +318,21 @@ mod test {
         // https://i2p.net/en/docs/overview/naming/#base32-names
         let name = "ukeu3k5oycgaauneqgtnvselmt4yemvoilkln7jpvamvfx7dnkdq.b32.i2p";
         let digest =
-            Vec::<u8>::from_hex("a2894dabaec08c0051a481a6dac88b64f98232ae42d4b6fd2fa81952dfe36a87")
+            Bytes32::from_hex("a2894dabaec08c0051a481a6dac88b64f98232ae42d4b6fd2fa81952dfe36a87")
                 .unwrap();
-        let addr = I2pAddr::Base32 {
-            digest: digest.try_into().unwrap(),
-            alt: false,
-        };
+        let addr = I2pAddr::Base32 { digest, alt: false };
         assert_eq!(name.parse::<I2pAddr>().unwrap(), addr);
         assert_eq!(addr.to_string(), name);
 
         // Independent fixture for "Extended Base32 Names" with flags 6 and sigtypes 7 and 11.
         // The RFC 8032 test 1 public key has CRC-32 0x3fa206b2 (Python zlib.crc32).
         let name = "wqa2tv22taayfmikw7kux7wtzfsaooqo4fzphwvgems26aq2nd3qoui2.b32.i2p";
-        let payload =
-            Vec::<u8>::from_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-                .unwrap();
+        let payload = ConfinedBlob::from_hex(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )
+        .unwrap();
         let addr = I2pAddr::ExtendedBase32 {
-            checksum: [0xb4, 0x01, 0xa9],
+            checksum: Bytes::from_array([0xb4, 0x01, 0xa9]),
             payload,
             alt: false,
         };
@@ -326,6 +367,13 @@ mod test {
             "khpazz3f747z5zet72s6g3dccw53bfdqyhxt5da4sv7ouve5veuq",
             // Invalid length.
             "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.b32.i2p",
+            // Malformed I2P address-book names violating I2P Naming Rules.
+            ".i2p",
+            "a..b.i2p",
+            "-leading.i2p",
+            "trailing-.i2p.alt",
+            "bad space.i2p",
+            "evil@host.i2p",
         ] {
             assert!(I2pAddr::from_str(raw).is_err());
         }
@@ -339,11 +387,12 @@ mod test {
             assert!(ends_with_suffix(&name));
             let addr = I2pAddr::try_from(name.clone()).unwrap();
             assert_eq!(addr, I2pAddr::Base32 {
-                digest: [0; 32],
+                digest: Bytes32::zero(),
                 alt
             });
             assert_eq!(String::from(addr), name.to_lowercase());
         }
+        assert_eq!(I2pAddr::from_str("STATS.I2P").unwrap().to_string(), "stats.i2p");
         assert!(!ends_with_suffix("example.i2p.example"));
         assert_eq!(
             I2pAddr::try_from("example".to_owned()),

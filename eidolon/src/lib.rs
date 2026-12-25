@@ -21,6 +21,7 @@
 // the License.
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! Eidolon: binary authentication protocol for network connections decoupled
@@ -54,10 +55,11 @@ extern crate amplify;
 
 use std::fmt::Debug;
 
+use amplify::confined::{SmallBlob, SmallVec};
 use cypher::{Cert, EcPk, EcSig, EcSign};
 
 /// Errors occurring while advancing the [`EidolonState`] authentication state machine.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error, From)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Error)]
 #[display(doc_comments)]
 pub enum Error<Id: EcPk> {
     /// authorization message has invalid length {0}
@@ -79,18 +81,19 @@ pub enum Error<Id: EcPk> {
 /// SANS-IO state machine for the Eidolon mutual peer authentication handshake.
 #[derive(Debug)]
 pub enum EidolonState<S: EcSig> {
-    /// Uninitialized state holding local credentials, an allowlist of remote peer IDs (empty
-    /// allows any valid peer), and whether this peer acts as the initiator (`true`) or responder
-    /// (`false`).
-    Uninit(Cert<S>, Vec<S::Pk>, bool),
-    /// Initiator initialized with the session nonce and ready to transmit its credentials.
-    Initiator(Cert<S>, Vec<S::Pk>, Vec<u8>),
-    /// Responder initialized with the session nonce and waiting to receive the initiator's
+    /// Uninitialized state holding local credentials, a confined allowlist of remote peer IDs
+    /// (empty allows any valid peer), and whether this peer acts as the initiator (`true`) or
+    /// responder (`false`).
+    Uninit(Cert<S>, SmallVec<S::Pk>, bool),
+    /// Initiator initialized with the confined session nonce and ready to transmit its
     /// credentials.
-    ResponderAwaits(Cert<S>, Vec<S::Pk>, Vec<u8>),
+    Initiator(Cert<S>, SmallVec<S::Pk>, SmallBlob),
+    /// Responder initialized with the confined session nonce and waiting to receive the
+    /// initiator's credentials.
+    ResponderAwaits(Cert<S>, SmallVec<S::Pk>, SmallBlob),
     /// Initiator has sent its credentials and is waiting to receive and verify the responder's
     /// credentials.
-    CredentialsSent(Vec<S::Pk>, Vec<u8>),
+    CredentialsSent(SmallVec<S::Pk>, SmallBlob),
     /// Mutual authentication succeeded; stores the verified [`Cert`] of the remote peer.
     Complete(Cert<S>),
 }
@@ -101,29 +104,30 @@ impl<S: EcSig> EidolonState<S> {
     /// Constructs a new uninitialized [`EidolonState`] in the **initiator** role.
     ///
     /// If `allowed_ids` is non-empty, only remote peers whose public key is contained in
-    /// `allowed_ids` will be accepted; an empty vector accepts any peer with a valid certificate
-    /// and nonce signature.
-    pub fn initiator(creds: Cert<S>, allowed_ids: Vec<S::Pk>) -> Self {
-        Self::Uninit(creds, allowed_ids, true)
+    /// `allowed_ids` will be accepted; an empty collection accepts any peer with a valid
+    /// certificate and nonce signature.
+    pub fn initiator(creds: Cert<S>, allowed_ids: impl IntoIterator<Item = S::Pk>) -> Self {
+        Self::Uninit(creds, SmallVec::from_iter_checked(allowed_ids), true)
     }
 
     /// Constructs a new uninitialized [`EidolonState`] in the **responder** role.
     ///
     /// If `allowed_ids` is non-empty, only remote peers whose public key is contained in
-    /// `allowed_ids` will be accepted; an empty vector accepts any peer with a valid certificate
-    /// and nonce signature.
-    pub fn responder(creds: Cert<S>, allowed_ids: Vec<S::Pk>) -> Self {
-        Self::Uninit(creds, allowed_ids, false)
+    /// `allowed_ids` will be accepted; an empty collection accepts any peer with a valid
+    /// certificate and nonce signature.
+    pub fn responder(creds: Cert<S>, allowed_ids: impl IntoIterator<Item = S::Pk>) -> Self {
+        Self::Uninit(creds, SmallVec::from_iter_checked(allowed_ids), false)
     }
 
     /// Initializes the authentication handshake with a channel-binding `nonce` (for example, the
-    /// handshake hash of the underlying encrypted session).
+    /// handshake hash of the underlying encrypted session), confined to at most `65,535` bytes.
     ///
     /// # Panics
     ///
-    /// Panics if [`Self::init`] has already been called on this state machine.
+    /// Panics if [`Self::init`] has already been called on this state machine or if `nonce`
+    /// exceeds `65,535` bytes.
     pub fn init(&mut self, nonce: impl AsRef<[u8]>) {
-        let nonce = nonce.as_ref().to_vec();
+        let nonce = SmallBlob::from_slice_checked(nonce.as_ref());
         *self = match self {
             Self::Uninit(cert, allowed_ids, true) => {
                 Self::Initiator(cert.clone(), allowed_ids.clone(), nonce)
@@ -153,7 +157,7 @@ impl<S: EcSig> EidolonState<S> {
     /// # Panics
     ///
     /// Panics if called before [`Self::init`].
-    pub fn advance<P: EcSign>(
+    pub fn advance<P: EcSign<Sig = S>>(
         &mut self,
         input: &[u8],
         signer: &P,
@@ -161,9 +165,13 @@ impl<S: EcSig> EidolonState<S> {
         match self {
             EidolonState::Uninit(_, _, _) => panic!("advancing uninitialized state machine"),
             EidolonState::Initiator(creds, allowed_ids, nonce) => {
-                debug_assert!(input.is_empty());
+                if !input.is_empty() {
+                    return Err(Error::InvalidLen(input.len()));
+                }
                 let data = Self::serialize_creds(creds, nonce, signer);
-                *self = EidolonState::CredentialsSent(allowed_ids.clone(), nonce.clone());
+                let allowed_ids = std::mem::take(allowed_ids);
+                let nonce = std::mem::take(nonce);
+                *self = EidolonState::CredentialsSent(allowed_ids, nonce);
                 Ok(data)
             }
             EidolonState::ResponderAwaits(creds, allowed_ids, nonce) => {
@@ -220,9 +228,9 @@ impl<S: EcSig> EidolonState<S> {
         let sig = &next[..S::COMPRESSED_LEN];
         let sig_nonce = &next[S::COMPRESSED_LEN..];
 
-        let pk = S::Pk::from_pk_compressed_slice(pk).expect("fixed length");
-        let sig = S::from_sig_compressed_slice(sig).expect("fixed length");
-        let sig_nonce = S::from_sig_compressed_slice(sig_nonce).expect("fixed length");
+        let pk = S::Pk::from_pk_compressed_slice(pk).map_err(|_| Error::InvalidCert)?;
+        let sig = S::from_sig_compressed_slice(sig).map_err(|_| Error::InvalidCert)?;
+        let sig_nonce = S::from_sig_compressed_slice(sig_nonce).map_err(|_| Error::SigMismatch)?;
 
         sig.verify(&pk, pk.to_pk_compressed()).map_err(|_| Error::InvalidCert)?;
         sig_nonce.verify(&pk, nonce).map_err(|_| Error::SigMismatch)?;
@@ -240,9 +248,9 @@ impl<S: EcSig> EidolonState<S> {
         Err(Error::Unauthorized(pk))
     }
 
-    fn serialize_creds<P: EcSign>(creds: &Cert<S>, nonce: &[u8], signer: &P) -> Vec<u8> {
+    fn serialize_creds<P: EcSign<Sig = S>>(creds: &Cert<S>, nonce: &[u8], signer: &P) -> Vec<u8> {
         let sig = signer.sign(nonce);
-        let mut data = Vec::with_capacity(S::Pk::COMPRESSED_LEN + S::COMPRESSED_LEN * 2);
+        let mut data = Vec::with_capacity(Self::MESSAGE_LEN);
         data.extend_from_slice(creds.pk.to_pk_compressed().as_ref());
         data.extend_from_slice(creds.sig.to_sig_compressed().as_ref());
         data.extend_from_slice(sig.to_sig_compressed().as_ref());
@@ -252,7 +260,7 @@ impl<S: EcSig> EidolonState<S> {
 
 #[cfg(test)]
 mod test {
-    use amplify::Bytes32;
+    use amplify::{Bytes32, Bytes64};
     use cypher::display::{Encoding, MultiDisplay};
     use cypher::{EcPkInvalid, EcSigInvalid, EcSk, EcSkInvalid, EcVerifyError};
 
@@ -276,12 +284,18 @@ mod test {
         fn to_pk_compressed(&self) -> Self::Compressed { Bytes32::from_byte_array(self.0) }
 
         fn from_pk_compressed(pk: Self::Compressed) -> Result<Self, EcPkInvalid> {
-            Ok(Self(pk.to_byte_array()))
+            let raw = pk.to_byte_array();
+            if raw == [0xFF; 32] {
+                Err(EcPkInvalid::default())
+            } else {
+                Ok(Self(raw))
+            }
         }
 
         fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
-            let arr: [u8; 32] = slice.try_into().map_err(|_| EcPkInvalid::default())?;
-            Ok(Self(arr))
+            Bytes32::from_slice(slice)
+                .map_err(|_| EcPkInvalid::default())
+                .and_then(Self::from_pk_compressed)
         }
     }
 
@@ -333,17 +347,23 @@ mod test {
     impl EcSig for TestSig {
         const COMPRESSED_LEN: usize = 64;
         type Pk = TestPk;
-        type Compressed = [u8; 64];
+        type Compressed = Bytes64;
 
-        fn to_sig_compressed(&self) -> Self::Compressed { self.0 }
+        fn to_sig_compressed(&self) -> Self::Compressed { Bytes64::from_byte_array(self.0) }
 
         fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid> {
-            Ok(Self(sig))
+            let raw = sig.to_byte_array();
+            if raw == [0xFF; 64] {
+                Err(EcSigInvalid::default())
+            } else {
+                Ok(Self(raw))
+            }
         }
 
         fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid> {
-            let arr: [u8; 64] = slice.try_into().map_err(|_| EcSigInvalid::default())?;
-            Ok(Self(arr))
+            Bytes64::from_slice(slice)
+                .map_err(|_| EcSigInvalid::default())
+                .and_then(Self::from_sig_compressed)
         }
 
         fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError> {
@@ -441,7 +461,25 @@ mod test {
 
         let mut initiator = EidolonState::initiator(alice_cert, vec![]);
         initiator.init(nonce);
+        // Initiator in write-first state must reject non-empty input instead of ignoring it.
+        assert_eq!(initiator.advance(&[0xAA], &alice_sk), Err(Error::InvalidLen(1)));
         let valid_msg = initiator.advance(&[], &alice_sk).unwrap();
+
+        // Malformed public key or signature encodings return structured errors instead of
+        // panicking.
+        let mut bad_pk_encoding = valid_msg.clone();
+        bad_pk_encoding[..32].fill(0xFF);
+        let mut resp = EidolonState::responder(bob_cert, []);
+        resp.init(nonce);
+        assert_eq!(resp.advance(&bad_pk_encoding, &bob_sk), Err(Error::InvalidCert));
+
+        let mut bad_cert_sig_encoding = valid_msg.clone();
+        bad_cert_sig_encoding[32..96].fill(0xFF);
+        assert_eq!(resp.advance(&bad_cert_sig_encoding, &bob_sk), Err(Error::InvalidCert));
+
+        let mut bad_nonce_sig_encoding = valid_msg.clone();
+        bad_nonce_sig_encoding[96..160].fill(0xFF);
+        assert_eq!(resp.advance(&bad_nonce_sig_encoding, &bob_sk), Err(Error::SigMismatch));
 
         // 1. Invalid lengths rejected by both responder and initiator.
         for bad_len in [0usize, 1, 159, 161] {

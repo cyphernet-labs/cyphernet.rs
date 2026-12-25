@@ -23,12 +23,15 @@
 //! Edwards25519 curve keys and EdDSA algorithm implementation for Ed25519 scheme.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::Deref;
 
-use amplify::Bytes32;
+use amplify::{Bytes32, Bytes64};
 
 use crate::display::{Encoding, MultiDisplay};
-use crate::{EcPk, EcPkInvalid, EcSig, EcSigInvalid, EcSign, EcSk, EcSkInvalid, EcVerifyError};
+use crate::{
+    ct_eq, EcPk, EcPkInvalid, EcSig, EcSigInvalid, EcSign, EcSk, EcSkInvalid, EcVerifyError,
+};
 
 // ============================================================================
 // ec25519 keys
@@ -44,14 +47,11 @@ impl EcPk for ec25519::PublicKey {
     type Compressed = Bytes32;
 
     fn base_point() -> Self {
-        ec25519::PublicKey::from_slice(
-            &[
-                0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-                0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-                0x66, 0x66, 0x66, 0x66,
-            ][..],
-        )
-        .expect("hardcoded basepoint value")
+        ec25519::PublicKey::new([
+            0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66,
+        ])
     }
 
     fn to_pk_compressed(&self) -> Self::Compressed { Bytes32::from_byte_array(*self.deref()) }
@@ -61,12 +61,7 @@ impl EcPk for ec25519::PublicKey {
     }
 
     fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
-        if slice.len() != Self::COMPRESSED_LEN {
-            return Err(EcPkInvalid {});
-        }
-        let mut buf = [0u8; 32];
-        buf.copy_from_slice(slice);
-        Self::from_pk_compressed(buf.into())
+        Bytes32::from_slice(slice).map_err(|_| EcPkInvalid {}).and_then(Self::from_pk_compressed)
     }
 }
 
@@ -91,14 +86,12 @@ impl EcSk for ec25519::SecretKey {
 #[cfg_attr(
     feature = "serde",
     derive(Serialize, Deserialize),
-    serde(into = "String", try_from = "String")
+    serde(into = "String", try_from = "amplify::serde::DeserBorrowStr")
 )]
 pub struct PublicKey(#[from] ec25519::PublicKey);
 
 impl PartialOrd for PublicKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.0.as_ref().partial_cmp(other.0.as_ref())
-    }
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
 
 impl Ord for PublicKey {
@@ -129,16 +122,23 @@ impl MultiDisplay<Encoding> for PublicKey {
 }
 
 /// Edwards25519 secret key used for Ed25519 EdDSA signing.
-#[derive(Wrapper, Clone, PartialEq, Eq, Hash, Debug, From)]
+///
+/// Equality is evaluated in constant time and [`fmt::Debug`] output is redacted so key material
+/// cannot leak into logs.
+#[derive(Wrapper, Clone, From)]
 #[wrapper(Deref)]
 pub struct PrivateKey(#[from] ec25519::SecretKey);
 
-impl PartialOrd for PrivateKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+impl PartialEq for PrivateKey {
+    fn eq(&self, other: &Self) -> bool { ct_eq(self.0.as_slice(), other.0.as_slice()) }
 }
 
-impl Ord for PrivateKey {
-    fn cmp(&self, other: &Self) -> Ordering { self.0.cmp(&other.0) }
+impl Eq for PrivateKey {}
+
+impl fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PrivateKey(<redacted>)")
+    }
 }
 
 impl EcSk for PrivateKey {
@@ -171,16 +171,16 @@ impl EcSig for ec25519::Signature {
     const COMPRESSED_LEN: usize = 64;
 
     type Pk = ec25519::PublicKey;
-    type Compressed = [u8; 64];
+    type Compressed = Bytes64;
 
-    fn to_sig_compressed(&self) -> Self::Compressed { *self.deref() }
+    fn to_sig_compressed(&self) -> Self::Compressed { Bytes64::from_byte_array(*self.deref()) }
 
     fn from_sig_compressed(sig: Self::Compressed) -> Result<Self, EcSigInvalid> {
-        Ok(Self::from_slice(&sig).expect("fixed length"))
+        Ok(Self::new(sig.to_byte_array()))
     }
 
     fn from_sig_compressed_slice(slice: &[u8]) -> Result<Self, EcSigInvalid> {
-        Self::from_slice(slice).map_err(|_| EcSigInvalid {})
+        Bytes64::from_slice(slice).map_err(|_| EcSigInvalid {}).and_then(Self::from_sig_compressed)
     }
 
     fn verify(&self, pk: &Self::Pk, msg: impl AsRef<[u8]>) -> Result<(), EcVerifyError> {
@@ -189,17 +189,14 @@ impl EcSig for ec25519::Signature {
 }
 
 /// Cryptographic signature.
-#[derive(Wrapper, Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[wrapper(Deref)]
-pub struct Signature(ec25519::Signature);
-
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] { self.0.as_ref() }
-}
-
-impl From<ec25519::Signature> for Signature {
-    fn from(other: ec25519::Signature) -> Self { Self(other) }
-}
+#[derive(Wrapper, Copy, Clone, PartialEq, Eq, Hash, Debug, From)]
+#[wrapper(Deref, AsSlice)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(into = "String", try_from = "amplify::serde::DeserBorrowStr")
+)]
+pub struct Signature(#[from] ec25519::Signature);
 
 impl MultiDisplay<Encoding> for Signature {
     type Display = String;
@@ -209,7 +206,7 @@ impl MultiDisplay<Encoding> for Signature {
 impl EcSig for Signature {
     const COMPRESSED_LEN: usize = 64;
     type Pk = PublicKey;
-    type Compressed = [u8; 64];
+    type Compressed = Bytes64;
 
     fn to_sig_compressed(&self) -> Self::Compressed { self.0.to_sig_compressed() }
 
@@ -239,6 +236,8 @@ impl EcSign for PrivateKey {
 mod human_readable {
     use std::fmt::{self, Display, Formatter};
     use std::str::FromStr;
+
+    use amplify::stringly::{impl_into_stringly_standard, impl_try_from_stringly_standard};
 
     use super::*;
     use crate::EcSerError;
@@ -283,15 +282,8 @@ mod human_readable {
         }
     }
 
-    impl From<PublicKey> for String {
-        fn from(other: PublicKey) -> Self { other.to_human_readable() }
-    }
-
-    impl TryFrom<String> for PublicKey {
-        type Error = EcSerError;
-
-        fn try_from(value: String) -> Result<Self, Self::Error> { Self::from_str(&value) }
-    }
+    impl_try_from_stringly_standard!(PublicKey);
+    impl_into_stringly_standard!(PublicKey);
 
     impl Display for Signature {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -310,6 +302,9 @@ mod human_readable {
             Ok(Self(sig))
         }
     }
+
+    impl_try_from_stringly_standard!(Signature);
+    impl_into_stringly_standard!(Signature);
 }
 
 #[cfg(feature = "pem")]
@@ -395,7 +390,9 @@ mod test {
         let (sk2, pk2) = PrivateKey::generate_keypair();
         assert_eq!(sk1.to_pk().unwrap(), pk1);
         assert_eq!(pk1.partial_cmp(&pk2), Some(pk1.cmp(&pk2)));
-        assert_eq!(sk1.partial_cmp(&sk2), Some(sk1.cmp(&sk2)));
+        assert_eq!(sk1, sk1.clone());
+        assert_ne!(sk1, sk2);
+        assert_eq!(format!("{sk1:?}"), "PrivateKey(<redacted>)");
 
         let sig = sk1.sign(b"message");
         assert_eq!(<Signature as AsRef<[u8]>>::as_ref(&sig).len(), 64);
@@ -457,11 +454,13 @@ mod test {
         let short_key = multibase::encode(multibase::Base::Base58Btc, [0xed, 0x01, 0xaa]);
         assert!(matches!(PublicKey::from_str(&short_key), Err(EcSerError::DataEncoding(_))));
 
-        // Signature Display and FromStr roundtrip + errors.
+        // Signature Display, FromStr, and stringly roundtrip + errors.
         let sig = sk.sign(b"signed payload");
         let sig_str = sig.to_string();
         assert!(sig_str.starts_with('z'));
         assert_eq!(Signature::from_str(&sig_str).unwrap(), sig);
+        assert_eq!(Signature::try_from(sig_str.as_str()).unwrap(), sig);
+        assert_eq!(String::from(sig), sig_str);
         assert!(matches!(Signature::from_str("!bad"), Err(EcSerError::DataEncoding(_))));
         let short_sig = multibase::encode(multibase::Base::Base58Btc, [0x11u8; 10]);
         assert!(matches!(Signature::from_str(&short_sig), Err(EcSerError::DataEncoding(_))));
@@ -469,17 +468,25 @@ mod test {
 
     #[cfg(all(feature = "serde", feature = "multibase"))]
     #[test]
-    fn ed25519_public_key_serde_roundtrip() {
+    fn ed25519_public_key_and_signature_serde_roundtrip() {
         use serde::de::value::{Error as DeError, StrDeserializer};
         use serde::Deserialize;
 
-        let (_, pk) = PrivateKey::generate_keypair();
+        let (sk, pk) = PrivateKey::generate_keypair();
         let encoded = String::from(pk);
         let restored = PublicKey::deserialize(StrDeserializer::<DeError>::new(&encoded)).unwrap();
         assert_eq!(restored, pk);
 
+        let sig = sk.sign(b"serde-msg");
+        let sig_encoded = String::from(sig);
+        let sig_restored =
+            Signature::deserialize(StrDeserializer::<DeError>::new(&sig_encoded)).unwrap();
+        assert_eq!(sig_restored, sig);
+
         let bad = PublicKey::deserialize(StrDeserializer::<DeError>::new("!invalid"));
         assert!(bad.is_err());
+        let bad_sig = Signature::deserialize(StrDeserializer::<DeError>::new("!invalid"));
+        assert!(bad_sig.is_err());
     }
 
     #[cfg(feature = "pem")]

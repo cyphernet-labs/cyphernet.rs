@@ -12,12 +12,13 @@ default-members = [
 authors = ["Dr. Maxim Orlovsky <orlovsky@cyphernet.io>"]
 homepage = "https://cyphernet.io"
 repository = "https://github.com/Cyphernet-DAO/rust-cyphernet"
-rust-version = "1.69" # B/c of amplify dependency
+rust-version = "1.100.0" # B/c of amplify dependency
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-amplify = "4.6.0"
+amplify = { version = "5.0.0-beta.6", features = ["ascii"] }
+cypherhash = { version = "0.2.1", features = ["std", "amplify_io"] }
 cyphergraphy = { path = "cyphergraphy", version = "0.3.1" }
 cypheraddr = { path = "addr", version = "0.4.1" }
 eidolon-auth = { path = "eidolon", version = "0.3.1" }
@@ -55,7 +56,7 @@ all = [
     "mixnets", "dns",
     "p2p-ed25519", "p2p-secp256k1",
     "x25519", "ed25519", "secp256k1", "bip340",
-    "sha2", "sha3", "blake3",
+    "sha2", "ripemd",
     "noise_all",
     "pem", "multibase", "serde",
 ]
@@ -80,14 +81,11 @@ bip340 = ["cyphergraphy/bip340"]
 
 # Digests
 sha2 = ["cyphergraphy/sha2"]
-sha3 = ["cyphergraphy/sha3"]
-blake3 = ["cyphergraphy/blake3"]
+ripemd = ["cyphergraphy/ripemd"]
 
 # Noise variants algorithms
-noise_all = ["noise_sha2", "noise_sha3", "noise_blake3", "noise_x25519", "noise_secp256k1"]
+noise_all = ["noise_sha2", "noise_x25519", "noise_secp256k1"]
 noise_sha2 = ["noise-framework/sha2"]
-noise_sha3 = ["noise-framework/sha3"]
-noise_blake3 = ["noise-framework/blake3"]
 noise_x25519 = ["noise-framework/x25519"]
 noise_secp256k1 = ["noise-framework/secp256k1"]
 

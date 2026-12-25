@@ -2,12 +2,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
 
-#[cfg(feature = "dns")]
-use cypheraddr::InetHost;
 use cypheraddr::{
     Addr, AddrParseError, Host, HostName, Localhost, NetAddr, PartialAddr, ProxiedAddr,
     ProxiedHost, ToSocketAddr,
 };
+#[cfg(feature = "dns")]
+use cypheraddr::{DnsName, InetHost, InvalidDnsName};
 
 fn check_socket(addr: impl Addr + ToSocketAddr, expected: SocketAddr) {
     assert!(!addr.requires_proxy());
@@ -144,13 +144,43 @@ fn internet_hosts_connect_directly_unless_explicitly_proxied() {
         assert_eq!(addr.to_string(), input);
     }
 
+    let dns_name = "example.org".parse::<DnsName>().unwrap();
+    assert_eq!(dns_name, "example.org");
+    assert_eq!(dns_name.len_u8(), 11);
     let dns = "example.org".parse::<InetHost>().unwrap();
-    assert_eq!(dns, InetHost::Dns("example.org".to_owned()));
+    assert_eq!(dns, InetHost::Dns(dns_name.clone()));
     let native = ProxiedHost::<NetAddr<InetHost>>::from(dns.clone());
     assert_eq!(native.proxy(), None);
     let proxied = ProxiedHost::with_proxy(dns.into(), proxy.clone());
     assert_eq!(proxied.proxy(), Some(&proxy));
-    assert_eq!(proxied, ProxiedHost::Dns("example.org".to_owned(), proxy));
+    assert_eq!(proxied, ProxiedHost::Dns(dns_name, proxy));
+}
+
+#[cfg(feature = "dns")]
+#[test]
+fn dns_names_enforce_rfc1123_charset_labels_and_255_octet_confinement() {
+    let max_ok = "a".repeat(255).parse::<DnsName>().unwrap();
+    assert_eq!(max_ok.len_u8(), 255);
+    assert!(!max_ok.requires_proxy());
+
+    assert_eq!("".parse::<DnsName>(), Err(InvalidDnsName::Empty));
+    assert_eq!("a".repeat(256).parse::<DnsName>(), Err(InvalidDnsName::TooLong(256)));
+    for malformed in [
+        ".example.org",
+        "example.org.",
+        "a..b",
+        "-leading.example.org",
+        "trailing-.example.org",
+        "user@example.org",
+        "example.org/path",
+        "example.org:80",
+    ] {
+        assert_eq!(malformed.parse::<DnsName>(), Err(InvalidDnsName::Malformed(malformed.into())));
+    }
+    for non_graphic in ["bad host.org", "evil\r\nHost:x", "ünicode.org"] {
+        assert!(matches!(non_graphic.parse::<DnsName>(), Err(InvalidDnsName::Ascii(_))));
+    }
+    assert_eq!(":80".parse::<NetAddr<HostName>>(), Err(AddrParseError::Dns(InvalidDnsName::Empty)));
 }
 
 #[cfg(feature = "dns")]
@@ -158,7 +188,7 @@ fn internet_hosts_connect_directly_unless_explicitly_proxied() {
 fn inet_socket_resolution_preserves_the_port() {
     // Use a numeric string to exercise the string resolver without an external DNS lookup.
     let expected = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
-    for host in [InetHost::localhost(), InetHost::Dns("127.0.0.1".to_owned())] {
+    for host in [InetHost::localhost(), InetHost::Dns("127.0.0.1".parse().unwrap())] {
         let addr = NetAddr::new(host, 8080);
         assert_eq!(addr.to_socket_addrs().unwrap().collect::<Vec<_>>(), [expected]);
     }

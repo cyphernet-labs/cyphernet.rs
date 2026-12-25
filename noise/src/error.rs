@@ -101,6 +101,12 @@ pub enum NoiseError {
     /// was expected
     PayloadNotEmpty,
 
+    /// unexpected input of {0} bytes received when waiting to write a handshake message
+    UnexpectedInput(usize),
+
+    /// outgoing payload is not allowed when reading the final handshake act
+    PayloadNotAllowed,
+
     /// handshake is complete, no further advance is possible
     HandshakeComplete,
 

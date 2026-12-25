@@ -40,13 +40,12 @@ use crate::{CipherState, HandshakePattern, InitiatorPattern, Keyset, NoiseState,
 struct Sha512Digest(Sha512);
 
 impl Digest for Sha512Digest {
-    const DIGEST_NAME: &'static str = "SHA512";
-    const OUTPUT_LEN: usize = 64;
-    const BLOCK_LEN: usize = 128;
+    const NAME: &'static str = "SHA512";
     type Output = [u8; 64];
+    type Block = [u8; 128];
 
     fn new() -> Self { Self(Sha512::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 
@@ -54,13 +53,12 @@ impl Digest for Sha512Digest {
 struct Blake2sDigest(Blake2s256);
 
 impl Digest for Blake2sDigest {
-    const DIGEST_NAME: &'static str = "BLAKE2s";
-    const OUTPUT_LEN: usize = 32;
-    const BLOCK_LEN: usize = 64;
+    const NAME: &'static str = "BLAKE2s";
     type Output = [u8; 32];
+    type Block = [u8; 64];
 
     fn new() -> Self { Self(Blake2s256::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 
@@ -68,13 +66,12 @@ impl Digest for Blake2sDigest {
 struct Blake2bDigest(Blake2b512);
 
 impl Digest for Blake2bDigest {
-    const DIGEST_NAME: &'static str = "BLAKE2b";
-    const OUTPUT_LEN: usize = 64;
-    const BLOCK_LEN: usize = 128;
+    const NAME: &'static str = "BLAKE2b";
     type Output = [u8; 64];
+    type Block = [u8; 128];
 
     fn new() -> Self { Self(Blake2b512::default()) }
-    fn input(&mut self, data: impl AsRef<[u8]>) { self.0.update(data.as_ref()); }
+    fn update(&mut self, data: &[u8]) { self.0.update(data); }
     fn finalize(self) -> Self::Output { self.0.finalize_fixed().into() }
 }
 
@@ -300,8 +297,8 @@ fn assert_symmetric_state_spec<D: Digest, const HASHLEN: usize>() {
     let (c1_exact, c2_exact) = s_exact.split();
     assert_eq!(s_exact.get_handshake_hash().as_ref(), exact_name.as_bytes());
     let expected_h_exact =
-        D::Output::try_from(exact_name.as_bytes()).unwrap_or_else(|_| unreachable!());
-    let (ek1, ek2) = hkdf_2::<D>(expected_h_exact, []);
+        D::output_from_slice(exact_name.as_bytes()).unwrap_or_else(|| unreachable!());
+    let (ek1, ek2) = hkdf_2::<D>(&expected_h_exact, []);
     let mut exp_c1 = CipherState::new();
     let mut exp_c2 = CipherState::new();
     exp_c1.initialize_key(SharedSecret::with_truncated(ek1));
@@ -311,20 +308,24 @@ fn assert_symmetric_state_spec<D: Digest, const HASHLEN: usize>() {
     let long_name = "B".repeat(HASHLEN + 1);
     let mut s_long = SymmetricState::<D>::with::<HASHLEN>(long_name.clone());
     let _ = s_long.split();
-    assert_eq!(s_long.get_handshake_hash(), D::digest(&long_name));
+    assert_eq!(s_long.get_handshake_hash(), D::digest(long_name.as_bytes()));
 
     // 2. Unkeyed `EncryptAndHash` / `DecryptAndHash`, `MixHash`, `MixKey`, `MixKeyAndHash`,
     //    `Split`.
-    let proto = format!("Noise_XX_25519_ChaChaPoly_{}", D::DIGEST_NAME);
+    let hash_name = match D::NAME {
+        "SHA-256" => "SHA256",
+        other => other,
+    };
+    let proto = format!("Noise_XX_25519_ChaChaPoly_{hash_name}");
     let mut writer = SymmetricState::<D>::with::<HASHLEN>(proto.clone());
     let mut reader = SymmetricState::<D>::with::<HASHLEN>(proto.clone());
 
     let mut expected_h = if proto.len() <= HASHLEN {
         let mut buf = [0u8; HASHLEN];
         buf[..proto.len()].copy_from_slice(proto.as_bytes());
-        D::Output::try_from(&buf[..]).unwrap_or_else(|_| unreachable!())
+        D::output_from_slice(&buf[..]).unwrap_or_else(|| unreachable!())
     } else {
-        D::digest(&proto)
+        D::digest(proto.as_bytes())
     };
     let expected_ck = expected_h;
 
@@ -343,12 +344,12 @@ fn assert_symmetric_state_spec<D: Digest, const HASHLEN: usize>() {
     let dh_secret = [0x3Cu8; 32];
     writer.mix_key(dh_secret);
     reader.mix_key(dh_secret);
-    let (expected_ck, temp_k) = hkdf_2::<D>(expected_ck, dh_secret);
+    let (expected_ck, temp_k) = hkdf_2::<D>(&expected_ck, dh_secret);
     let k = SharedSecret::with_truncated(temp_k);
 
     // Keyed EncryptAndHash uses `h` as AEAD AD and mixes `ciphertext` (not plaintext) into `h`.
     let keyed_ct = writer.encrypt_and_hash(b"secret-static").unwrap();
-    let manual_ct = encrypt(k, 0, expected_h.as_ref(), b"secret-static").unwrap();
+    let manual_ct = encrypt(&k, 0, expected_h.as_ref(), b"secret-static").unwrap();
     assert_eq!(keyed_ct, manual_ct);
     expected_h = D::digest_concat([expected_h.as_ref(), &keyed_ct]);
 
@@ -363,12 +364,12 @@ fn assert_symmetric_state_spec<D: Digest, const HASHLEN: usize>() {
     let psk = [0x9Au8; 32];
     writer.mix_key_and_hash(psk);
     reader.mix_key_and_hash(psk);
-    let (expected_ck, temp_h, temp_k) = hkdf_3::<D>(expected_ck, psk);
+    let (expected_ck, temp_h, temp_k) = hkdf_3::<D>(&expected_ck, psk);
     expected_h = D::digest_concat([expected_h.as_ref(), temp_h.as_ref()]);
     let psk_k = SharedSecret::with_truncated(temp_k);
 
     let psk_ct = writer.encrypt_and_hash(b"psk-payload").unwrap();
-    assert_eq!(psk_ct, encrypt(psk_k, 0, expected_h.as_ref(), b"psk-payload").unwrap());
+    assert_eq!(psk_ct, encrypt(&psk_k, 0, expected_h.as_ref(), b"psk-payload").unwrap());
     assert_eq!(reader.decrypt_and_hash(&psk_ct).unwrap(), b"psk-payload");
     expected_h = D::digest_concat([expected_h.as_ref(), &psk_ct]);
 
@@ -378,7 +379,7 @@ fn assert_symmetric_state_spec<D: Digest, const HASHLEN: usize>() {
     assert_eq!(writer.get_handshake_hash(), expected_h);
     assert_eq!(reader.get_handshake_hash(), expected_h);
 
-    let (sk1, sk2) = hkdf_2::<D>(expected_ck, []);
+    let (sk1, sk2) = hkdf_2::<D>(&expected_ck, []);
     let mut exp_s1 = CipherState::new();
     let mut exp_s2 = CipherState::new();
     exp_s1.initialize_key(SharedSecret::with_truncated(sk1));
@@ -398,7 +399,7 @@ fn symmetric_state_spec_for_all_four_standard_hashes() {
     assert_eq!(name_40.len(), 40);
     let mut s32 = SymmetricState::<Sha256>::with::<32>(name_40.to_owned());
     let _ = s32.split();
-    assert_eq!(s32.get_handshake_hash(), Sha256::digest(name_40));
+    assert_eq!(s32.get_handshake_hash(), Sha256::digest(name_40.as_bytes()));
 
     let mut s64 = SymmetricState::<Sha512Digest>::with::<64>(name_40.to_owned());
     let _ = s64.split();

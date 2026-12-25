@@ -23,6 +23,7 @@
 //! Curve25519 keys and ECDH algorithm implementation for X25519 scheme.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::Deref;
 
 use amplify::Bytes32;
@@ -51,12 +52,7 @@ impl EcPk for ec25519::x25519::PublicKey {
     }
 
     fn from_pk_compressed_slice(slice: &[u8]) -> Result<Self, EcPkInvalid> {
-        if slice.len() != Self::COMPRESSED_LEN {
-            return Err(EcPkInvalid {});
-        }
-        let mut buf = [0u8; 32];
-        buf.copy_from_slice(slice);
-        Self::from_pk_compressed(buf.into())
+        Bytes32::from_slice(slice).map_err(|_| EcPkInvalid {}).and_then(Self::from_pk_compressed)
     }
 }
 
@@ -78,19 +74,30 @@ impl EcSk for ec25519::x25519::SecretKey {
 // Key newtypes
 
 /// 32-byte shared secret output produced by X25519 Diffie-Hellman key agreement.
-#[derive(Wrapper, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug, From)]
-#[wrapper(Deref)]
+///
+/// Equality (including [`Self::is_empty`]) is evaluated in constant time and [`fmt::Debug`] output
+/// is redacted so shared key material cannot leak into logs.
+#[derive(Wrapper, Copy, Clone, From)]
+#[wrapper(Deref, AsSlice)]
 pub struct SharedSecret([u8; 32]);
 
-impl AsRef<[u8]> for SharedSecret {
-    fn as_ref(&self) -> &[u8] { &self.0 }
+impl PartialEq for SharedSecret {
+    fn eq(&self, other: &Self) -> bool { ct_eq(&self.0, &other.0) }
+}
+
+impl Eq for SharedSecret {}
+
+impl fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedSecret(<redacted>)")
+    }
 }
 
 impl SharedSecret {
     /// Returns an all-zero 32-byte [`SharedSecret`].
-    pub fn empty() -> Self { SharedSecret([0u8; 32]) }
+    pub const fn empty() -> Self { SharedSecret([0u8; 32]) }
 
-    /// Checks whether this [`SharedSecret`] consists entirely of zero bytes.
+    /// Checks in constant time whether this [`SharedSecret`] consists entirely of zero bytes.
     pub fn is_empty(self) -> bool { self == Self::empty() }
 }
 
@@ -100,9 +107,7 @@ impl SharedSecret {
 pub struct PublicKey(#[from] ec25519::x25519::PublicKey);
 
 impl PartialOrd for PublicKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.0.as_ref().partial_cmp(other.0.as_ref())
-    }
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
 
 impl Ord for PublicKey {
@@ -133,16 +138,23 @@ impl MultiDisplay<Encoding> for PublicKey {
 }
 
 /// Curve25519 secret key used for X25519 Diffie-Hellman key exchange.
-#[derive(Wrapper, Clone, PartialEq, Eq, Hash, Debug, From)]
+///
+/// Equality is evaluated in constant time and [`fmt::Debug`] output is redacted so key material
+/// cannot leak into logs.
+#[derive(Wrapper, Clone, From)]
 #[wrapper(Deref)]
 pub struct PrivateKey(#[from] ec25519::x25519::SecretKey);
 
-impl PartialOrd for PrivateKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+impl PartialEq for PrivateKey {
+    fn eq(&self, other: &Self) -> bool { ct_eq(self.0.as_slice(), other.0.as_slice()) }
 }
 
-impl Ord for PrivateKey {
-    fn cmp(&self, other: &Self) -> Ordering { self.0.cmp(&other.0) }
+impl Eq for PrivateKey {}
+
+impl fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PrivateKey(<redacted>)")
+    }
 }
 
 impl EcSk for PrivateKey {
@@ -293,11 +305,15 @@ mod test {
         let weak_pk = PublicKey::from_pk_compressed_slice(&[0u8; 32]).unwrap();
         assert_eq!(alice_sk.ecdh(&weak_pk), Err(EcdhError::WeakPk));
 
-        // Keypair generation and ordering traits.
+        // Keypair generation, ordering on public keys, and redacted Debug / constant-time Eq on
+        // secrets.
         let (k1_sk, k1_pk) = PrivateKey::generate_keypair();
         let (k2_sk, k2_pk) = PrivateKey::generate_keypair();
         assert_eq!(k1_sk.to_pk().unwrap(), k1_pk);
         assert_eq!(k1_pk.partial_cmp(&k2_pk), Some(k1_pk.cmp(&k2_pk)));
-        assert_eq!(k1_sk.partial_cmp(&k2_sk), Some(k1_sk.cmp(&k2_sk)));
+        assert_eq!(k1_sk, k1_sk.clone());
+        assert_ne!(k1_sk, k2_sk);
+        assert_eq!(format!("{k1_sk:?}"), "PrivateKey(<redacted>)");
+        assert_eq!(format!("{shared_ab:?}"), "SharedSecret(<redacted>)");
     }
 }

@@ -20,22 +20,27 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::str::FromStr;
-use std::string::FromUtf8Error;
 
+use amplify::ascii::{AsciiError, AsciiGraphic, AsciiStr};
+use amplify::io::traits::{Read, Write};
+use amplify::io::IoError;
 use cypheraddr::{AddrParseError, HostName};
 
 use super::*;
 
-#[derive(Debug, Display, Error, From)]
+/// Errors occurring during binary SOCKS5 wire encoding or decoding.
+#[derive(Clone, Eq, PartialEq, Debug, Display, Error, From)]
+#[display(doc_comments)]
 pub enum EncodingError {
+    /// I/O error while reading or writing SOCKS5 frame
     #[from]
+    #[from(std::io::Error)]
     #[display(inner)]
-    Io(io::Error),
+    Io(IoError),
 
-    /// not supported version of host information
+    /// not supported version of host information ({0:#04x})
     UnknownHostCode(u8),
 
     /// used address type is not supported
@@ -44,9 +49,10 @@ pub enum EncodingError {
     /// the provided domain name has length {0} exceeding max length of 255 bytes
     DomainNameTooLong(usize),
 
+    /// invalid graphic ASCII domain name in SOCKS5 frame
     #[from]
     #[display(inner)]
-    InvalidDomainName(FromUtf8Error),
+    InvalidDomainName(AsciiError),
 
     /// invalid server response version {0}
     InvalidVersion(u8),
@@ -54,13 +60,17 @@ pub enum EncodingError {
     /// invalid reserve byte value in server response
     InvalidReserveByte,
 
+    /// invalid network address in SOCKS5 frame
     #[from]
     #[display(inner)]
     InvalidAddress(AddrParseError),
 }
 
+/// Binary wire encoding and decoding over [`amplify::io::traits::Read`] and [`Write`] streams.
 pub trait Encoding: Sized {
+    /// Decodes a value from `reader`.
     fn decode(reader: &mut impl Read) -> Result<Self, EncodingError>;
+    /// Encodes `self` into `writer`.
     fn encode(&self, writer: &mut impl Write) -> Result<(), EncodingError>;
 }
 
@@ -167,8 +177,8 @@ impl Encoding for HostName {
                 let len = u8::decode(reader)?;
                 let mut domain = vec![0; len as usize];
                 reader.read_exact(&mut domain)?;
-                let domain = String::from_utf8(domain).map_err(EncodingError::InvalidDomainName)?;
-                HostName::from_str(&domain).map_err(EncodingError::from)
+                let domain = AsciiStr::<AsciiGraphic>::try_from_bytes(&domain)?;
+                HostName::from_str(domain.as_str()).map_err(EncodingError::from)
             }
             unknown => Err(EncodingError::UnknownHostCode(unknown)),
         }
@@ -188,27 +198,20 @@ impl Encoding for HostName {
             #[cfg(feature = "dns")]
             HostName::Dns(name) => {
                 DOMAIN.encode(writer)?;
-                name.to_string()
+                name.len_u8().encode(writer)?;
+                return writer.write_all(name.as_bytes()).map_err(EncodingError::from);
             }
             #[cfg(feature = "tor")]
-            HostName::Tor(addr) => {
-                DOMAIN.encode(writer)?;
-                addr.to_string()
-            }
+            HostName::Tor(addr) => addr.to_string(),
             #[cfg(feature = "i2p")]
-            HostName::I2p(addr) => {
-                DOMAIN.encode(writer)?;
-                addr.to_string()
-            }
+            HostName::I2p(addr) => addr.to_string(),
             #[cfg(feature = "nym")]
-            HostName::Nym(addr) => {
-                DOMAIN.encode(writer)?;
-                addr.to_string()
-            }
+            HostName::Nym(addr) => addr.to_string(),
             _ => return Err(EncodingError::AddrNotSupported),
         };
         let len =
             u8::try_from(name.len()).map_err(|_| EncodingError::DomainNameTooLong(name.len()))?;
+        DOMAIN.encode(writer)?;
         len.encode(writer)?;
         writer.write_all(name.as_bytes()).map_err(EncodingError::from)
     }
@@ -223,13 +226,13 @@ impl Encoding for NetAddr<HostName> {
 
     fn encode(&self, writer: &mut impl Write) -> Result<(), EncodingError> {
         self.host.encode(writer)?;
-        self.port.encode(writer).map_err(EncodingError::from)
+        self.port.encode(writer)
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::io::Cursor;
+    use amplify::io::Cursor;
 
     use super::*;
 
@@ -239,7 +242,7 @@ mod test {
         let mut cursor = Cursor::new(&buf);
         let decoded = T::decode(&mut cursor).unwrap();
         assert_eq!(&decoded, val);
-        assert_eq!(cursor.position() as usize, buf.len());
+        assert!(cursor.is_eof());
         buf
     }
 
@@ -295,14 +298,15 @@ mod test {
 
         // Unknown ATYP code.
         let err = HostName::decode(&mut Cursor::new(&[0x99])).unwrap_err();
-        assert!(matches!(err, EncodingError::UnknownHostCode(0x99)));
-        assert!(err.to_string().contains("not supported version") || !err.to_string().is_empty());
+        assert_eq!(err, EncodingError::UnknownHostCode(0x99));
+        assert!(err.to_string().contains("not supported version"));
 
-        // Invalid UTF-8 in domain name.
-        let invalid_utf8 = [DOMAIN, 2, 0xFF, 0xFE];
-        let err = HostName::decode(&mut Cursor::new(&invalid_utf8)).unwrap_err();
-        assert!(matches!(err, EncodingError::InvalidDomainName(_)));
-        assert!(!err.to_string().is_empty());
+        // Non-ASCII and ASCII control/whitespace bytes in domain name are rejected.
+        for bad_domain in [&[DOMAIN, 2, 0xFF, 0xFE][..], &[DOMAIN, 3, b'a', b' ', b'b'][..]] {
+            let err = HostName::decode(&mut Cursor::new(bad_domain)).unwrap_err();
+            assert!(matches!(err, EncodingError::InvalidDomainName(_)));
+            assert!(!err.to_string().is_empty());
+        }
 
         // Truncated domain payload.
         assert!(matches!(
@@ -350,15 +354,38 @@ mod test {
     #[cfg(feature = "dns")]
     #[test]
     fn dns_domain_encoding_and_max_length_limit() {
-        let addr = NetAddr::new(HostName::Dns(s!("cyphernet.io")), 9735);
+        let addr = NetAddr::new(HostName::Dns("cyphernet.io".parse().unwrap()), 9735);
         let mut expected = vec![DOMAIN, 12];
         expected.extend_from_slice(b"cyphernet.io");
         expected.extend_from_slice(&9735u16.to_be_bytes());
         assert_eq!(roundtrip(&addr), expected);
 
-        let too_long = HostName::Dns("a".repeat(256));
+        // Over-255 DNS names are rejected at the type boundary by `DnsName`.
+        assert!("a".repeat(256).parse::<cypheraddr::DnsName>().is_err());
+    }
+
+    #[cfg(feature = "i2p")]
+    #[test]
+    fn i2p_address_encoding_roundtrip_and_oversized_ext_b32() {
+        use amplify::confined::ConfinedBlob;
+        use amplify::Bytes;
+        use cypheraddr::i2p::I2pAddr;
+
+        let addr: NetAddr<HostName> =
+            "udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p:4444".parse().unwrap();
+        let bytes = roundtrip(&addr);
+        assert_eq!(bytes[0], DOMAIN);
+
+        // RSA-4096 ExtendedBase32 I2P destination exceeds SOCKS5's 255-byte domain limit without
+        // writing partial frame bytes.
+        let oversized = HostName::I2p(I2pAddr::ExtendedBase32 {
+            checksum: Bytes::from_array([0x00, 0x06, 0x0b]),
+            payload: ConfinedBlob::try_from(vec![0x42u8; 512]).unwrap(),
+            alt: false,
+        });
         let mut out = Vec::new();
-        assert!(matches!(too_long.encode(&mut out), Err(EncodingError::DomainNameTooLong(256))));
+        assert_eq!(oversized.encode(&mut out), Err(EncodingError::DomainNameTooLong(832)));
+        assert!(out.is_empty());
     }
 
     #[cfg(feature = "tor")]
@@ -376,14 +403,5 @@ mod test {
             HostName::decode(&mut Cursor::new(&bad)),
             Err(EncodingError::InvalidAddress(AddrParseError::Tor(_)))
         ));
-    }
-
-    #[cfg(feature = "i2p")]
-    #[test]
-    fn i2p_address_encoding_roundtrip() {
-        let addr: NetAddr<HostName> =
-            "udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p:4444".parse().unwrap();
-        let bytes = roundtrip(&addr);
-        assert_eq!(bytes[0], DOMAIN);
     }
 }

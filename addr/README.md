@@ -29,7 +29,7 @@ Type: Library
 Kind: Free software
 License: Apache-2.0
 Language: Rust
-Compiler: 1.69
+Compiler: 1.100.0
 Author: Maxim Orlovsky
 Maintained: Cyphernet DAO, Switzerland
 Maintainers:
@@ -48,7 +48,9 @@ Maintainers:
 
 ### Address types
 
-- `InetHost` *(feature `dns`)* — IPv4/IPv6 address or DNS domain name resolvable
+- `DnsName` *(feature `dns`)* — validated RFC 1123 graphic ASCII DNS name
+  confined to `1..=255` octets.
+- `InetHost` *(feature `dns`)* — IPv4/IPv6 address or `DnsName` resolvable
   by the operating system.
 - `HostName` — IP, DNS, Tor (`.onion`), I2P (`.i2p` / `.b32.i2p` / `.i2p.alt`),
   or Nym host name (without port or proxy information).

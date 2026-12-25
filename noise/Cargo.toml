@@ -34,8 +34,7 @@ x25519 = ["cyphergraphy/x25519", "cyphergraphy/keygen_25519"]
 secp256k1 = ["cyphergraphy/secp256k1", "cyphergraphy/keygen_secp256k1"]
 # Digest algorithms
 sha2 = ["cyphergraphy/sha2"]
-sha3 = ["cyphergraphy/sha3"]
-blake3 = ["cyphergraphy/blake3"]
+ripemd = ["cyphergraphy/ripemd"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -25,10 +25,12 @@
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+use amplify::stringly::{impl_into_stringly_standard, impl_try_from_stringly_standard};
+use amplify::Bytes32;
 use base32::Alphabet;
 use cypher::ed25519::PublicKey;
 use cypher::{EcPk, EcPkInvalid};
-use sha3::Digest;
+use cypherhash::sha3_256;
 
 const ALPHABET: Alphabet = Alphabet::RFC4648 { padding: false };
 /// Length in bytes of a binary-encoded Tor v3 onion address (`32`-byte Ed25519 public key +
@@ -41,7 +43,7 @@ pub const ONION_V3_RAW_LEN: usize = 35;
 #[cfg_attr(
     feature = "serde",
     derive(Serialize, Deserialize),
-    serde(into = "String", try_from = "String")
+    serde(into = "String", try_from = "amplify::serde::DeserBorrowStr")
 )]
 pub struct OnionAddrV3 {
     pk: PublicKey,
@@ -50,11 +52,12 @@ pub struct OnionAddrV3 {
 
 impl From<PublicKey> for OnionAddrV3 {
     fn from(pk: PublicKey) -> Self {
-        let mut h = sha3::Sha3_256::default();
-        h.update(b".onion checksum");
-        h.update(&pk[..]);
-        h.update([3u8]);
-        let hash = h.finalize();
+        const PREFIX: &[u8; 15] = b".onion checksum";
+        let mut msg = [0u8; 15 + 32 + 1];
+        msg[..15].copy_from_slice(PREFIX);
+        msg[15..47].copy_from_slice(&pk[..]);
+        msg[47] = 3;
+        let hash = sha3_256(&msg);
         let checksum = u16::from_le_bytes([hash[0], hash[1]]);
         Self { pk, checksum }
     }
@@ -81,25 +84,23 @@ pub enum OnionAddrDecodeError {
 }
 
 impl OnionAddrV3 {
+    /// Returns the Ed25519 [`PublicKey`] encoded in this onion address.
+    pub const fn public_key(&self) -> PublicKey { self.pk }
+
     /// Extracts the underlying Ed25519 [`PublicKey`] encoded in this onion address.
-    pub fn into_public_key(self) -> PublicKey { self.pk }
+    pub const fn into_public_key(self) -> PublicKey { self.pk }
 
     /// Decodes a 35-byte binary Tor v3 onion address (`pubkey || checksum || 0x03`), verifying the
     /// version byte, public key, and SHA3-256 checksum.
     pub fn from_raw_bytes(bytes: [u8; ONION_V3_RAW_LEN]) -> Result<Self, OnionAddrDecodeError> {
-        let mut pk = [0u8; 32];
-        let mut checksum = [0u8; 2];
         let version = bytes[ONION_V3_RAW_LEN - 1];
-
         if version != 3 {
             return Err(OnionAddrDecodeError::UnsupportedVersion(version));
         }
 
-        pk.copy_from_slice(&bytes[..32]);
-        checksum.copy_from_slice(&bytes[32..34]);
-
-        let pk = PublicKey::from_pk_compressed(pk.into())?;
-        let checksum = u16::from_le_bytes(checksum);
+        let pk_bytes = Bytes32::from_slice_checked(&bytes[..32]);
+        let pk = PublicKey::from_pk_compressed(pk_bytes)?;
+        let checksum = u16::from_le_bytes([bytes[32], bytes[33]]);
         let addr = OnionAddrV3::from(pk);
 
         if addr.checksum != checksum {
@@ -120,7 +121,7 @@ impl OnionAddrV3 {
     }
 
     /// Returns the 16-bit truncated SHA3-256 checksum embedded in this onion address.
-    pub fn checksum(self) -> u16 { self.checksum }
+    pub const fn checksum(self) -> u16 { self.checksum }
 }
 
 /// Errors occurring when parsing an [`OnionAddrV3`] from a `<base32>.onion` string.
@@ -197,15 +198,8 @@ impl Display for OnionAddrV3 {
     }
 }
 
-impl From<OnionAddrV3> for String {
-    fn from(other: OnionAddrV3) -> Self { other.to_string() }
-}
-
-impl TryFrom<String> for OnionAddrV3 {
-    type Error = OnionAddrParseError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> { Self::from_str(&value) }
-}
+impl_try_from_stringly_standard!(OnionAddrV3);
+impl_into_stringly_standard!(OnionAddrV3);
 
 #[cfg(test)]
 mod test {
