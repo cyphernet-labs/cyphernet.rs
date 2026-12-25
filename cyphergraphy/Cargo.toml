@@ -1,6 +1,6 @@
 [package]
 name = "cyphergraphy"
-version = "0.3.1"
+version = "0.5.0-beta.1"
 description = "Implementation-independent abstractions for main cryptographic algorithms (part of cyphernet suite)"
 keywords = ["cyphernet", "privacy", "secp256k1", "curve25519", "ed25519"]
 categories = ["network-programming", "cryptography"]
