@@ -233,16 +233,36 @@ where
     type Err = AddrParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some((host, port)) = s.rsplit_once(':') {
-            Ok(PartialAddr {
+        // The colons in `[::1]` are a part of the address
+        let bracketed = s.starts_with('[') && s.find(']') == Some(s.len() - 1);
+        match s.rsplit_once(':') {
+            Some((host, port)) if !bracketed => Ok(PartialAddr {
                 host: H::from_str(host)?,
                 port: Some(u16::from_str(port).map_err(|_| AddrParseError::InvalidPort)?),
-            })
-        } else {
-            Ok(PartialAddr {
+            }),
+            _ => Ok(PartialAddr {
                 host: H::from_str(s)?,
                 port: None,
-            })
+            }),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dns"))]
+mod test {
+    use super::*;
+
+    #[test]
+    fn partial_addr_ipv6_without_port() {
+        let with_port = PartialAddr::<HostName, 0>::from_str("[::1]:80").unwrap();
+        let no_port = PartialAddr::<HostName, 0>::from_str("[::1]").unwrap();
+        assert_eq!(no_port.host, with_port.host);
+        assert_eq!(with_port.port, Some(80));
+        assert_eq!(no_port.port, None);
+
+        for s in ["[::1]x", "[::1]:80]"] {
+            let res = PartialAddr::<HostName, 0>::from_str(s);
+            assert!(matches!(res, Err(AddrParseError::InvalidPort)));
         }
     }
 }
